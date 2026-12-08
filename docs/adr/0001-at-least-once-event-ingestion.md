@@ -4,21 +4,24 @@
 Accepted
 
 ## Context
-Soroban contract events are polled via the `getEvents` RPC method. RPC nodes can experience network partitions, rate limits, or transient timeouts. The indexer must guarantee that no contract events (bounty posted, claimed, approved, cancelled) are permanently skipped, and that duplicate event deliveries do not corrupt relational database state.
+Soroban contract events are polled via the `getEvents` RPC method. RPC nodes can experience network partitions, rate limits, or transient timeouts, and the indexer process itself can crash or be restarted at any point. The indexer must guarantee that no contract events (bounty posted, claimed, completed, cancelled) are permanently skipped, and that duplicate event deliveries — whether from an RPC retry or from reprocessing after a crash — do not corrupt relational database state.
 
 ## Decision
 1. **Ledger Cursor as Single Source of Progress**:
-   - The indexer tracks the latest successfully ingested ledger sequence number in the `indexer_cursor` table.
-   - The polling window always requests events starting from `last_ledger + 1`.
+   - The indexer tracks the next ledger to resume from in the single-row `cursor` table (`last_ledger`).
+   - On a cold start (no events ever ingested), the starting ledger is the optional `START_LEDGER` setting if configured, otherwise the RPC node's oldest retained ledger (`getHealth`'s `oldestLedger`) — never ledger 1, which would be outside the node's retention window on a long-lived network and fail forever. If the saved position has itself fallen behind the node's retention window (e.g. the indexer was down longer than the window covers), the gap is unrecoverable from that RPC node; a warning is logged and ingestion resumes from the oldest ledger still available rather than failing forever.
+   - Each poll requests events starting from that ledger and follows the RPC's own pagination cursor (a separate, short-lived concept from the database `cursor` table) until a page shorter than the page limit confirms the window has been scanned exhaustively. Only then is the database cursor advanced — to the ledger the RPC reported as its latest as of that exhaustive scan — so a window is never marked "done" based on a single, possibly-incomplete page.
 
-2. **Atomic Ingestion Transactions**:
-   - Updating the bounty status, inserting into the immutable `events` table, and advancing the `indexer_cursor` are wrapped in a single database transaction (`tx.Begin() ... tx.Commit()`).
-   - If a failure occurs mid-batch, the transaction rolls back, and the cursor does not advance.
+2. **Per-Event Atomic Transactions**:
+   - Each event is processed in its own transaction: ensure the bounty row exists (reading its title, description and current state from the contract via `simulateTransaction`'s `get_bounty` if this is the first time the indexer has seen this bounty — events themselves don't carry title/description), insert the event row, and apply the event's incremental state change, all committed together.
+   - If the contract read needed to create a new bounty row fails, the transaction rolls back entirely — the event is not recorded as processed, so the next poll retries it rather than persisting an incomplete bounty.
+   - The ingestion cursor is advanced in a separate transaction only after every event up to that ledger has already been durably committed. A crash between committing an event and advancing the cursor simply causes that event to be seen again on the next poll, which is safe (see idempotency, below).
 
-3. **Idempotent Upserts**:
-   - Event insertions use unique constraints on `(bounty_id, event_type, ledger_sequence)`.
-   - Repeated processing of the same ledger produces identical database state without side effects.
+3. **Idempotent Inserts**:
+   - Event insertions use `INSERT ... ON CONFLICT (event_id) DO NOTHING` against a unique constraint on the RPC's own globally unique per-event `id` (migration 005) — not a derived key, since neither `(bounty_id, event_type)` nor `(bounty_id, event_type, ledger)` is guaranteed unique for a contract event.
+   - When an insert is a no-op (the event was already recorded), no further state change is applied: reprocessing the same event, or the same batch of events, is a no-op end to end.
 
 ## Consequences
-- At-least-once processing guarantees zero missing bounties.
-- Crash-resilient state recovery upon indexer restarts.
+- At-least-once delivery, exactly-once effect: the same event may be *seen* by the indexer more than once (RPC retries, or reprocessing after a crash between an event commit and the next cursor advance), but its effect on bounty state is applied at most once, because the effect is gated on a successful, uniquely-constrained event insert.
+- Crash-resilient state recovery: on restart, the indexer resumes from the last durably-advanced cursor position; any events at or after that position are re-requested from the RPC and safely no-op if already recorded.
+- A bounty's title and description are only ever sourced from the contract directly, never from a placeholder, so a bounty row is either absent or complete — it cannot be half-populated while the indexer retries a failed contract read.
