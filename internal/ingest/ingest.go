@@ -78,6 +78,7 @@ func (idx *Indexer) tick(ctx context.Context) error {
 	}
 
 	fromLedger := idx.determineStartLedger(lastLedger, health.OldestLedger)
+	log.Printf("ingest: starting scan from ledger %d (node retains %d-%d)", fromLedger, health.OldestLedger, health.LatestLedger)
 
 	// prevScanned guards against a stuck cursor: a window-end cursor must
 	// always decode to a ledger strictly past the previous one, since each
@@ -104,6 +105,7 @@ func (idx *Indexer) tick(ctx context.Context) error {
 			// the returned cursor points at the last event, not a scan
 			// boundary, so progress can't be checkpointed yet. Keep
 			// paginating.
+			log.Printf("ingest: scan window full (%d events), continuing from the same window's cursor", len(page.Events))
 			cursor = page.Cursor
 			continue
 		}
@@ -126,11 +128,13 @@ func (idx *Indexer) tick(ctx context.Context) error {
 
 		if page.ScannedThroughLedger >= page.LatestLedger {
 			// Caught up to the RPC node's current tip: this tick is done.
+			log.Printf("ingest: caught up to the node's latest ledger %d (%d events in this window)", page.LatestLedger, len(page.Events))
 			return nil
 		}
 
 		// Not yet caught up — the 10,000-ledger cap cut the window short
 		// of the tip. Continue scanning forward from the window-end cursor.
+		log.Printf("ingest: scanned through ledger %d of %d (%d events in this window), continuing", page.ScannedThroughLedger, page.LatestLedger, len(page.Events))
 		cursor = page.Cursor
 	}
 }
