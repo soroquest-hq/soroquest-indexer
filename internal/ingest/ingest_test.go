@@ -1,0 +1,567 @@
+package ingest
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/soroquest-hq/soroquest-indexer/internal/db"
+	"github.com/soroquest-hq/soroquest-indexer/internal/stellar"
+	"github.com/stellar/go/keypair"
+	"github.com/stellar/go/strkey"
+	"github.com/stellar/go/toid"
+	"github.com/stellar/go/xdr"
+)
+
+// testTokenAddr is a syntactically valid contract address, reused as both
+// the token field in fake bounty responses and the Client's contractID
+// (the fake RPC server below ignores which contract was actually asked
+// about and always serves the one bounty it was configured with).
+const testTokenAddr = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+
+const testPassphrase = "Test SDF Network ; September 2015"
+
+// --- Postgres integration test setup ---
+
+// setupTestDB connects to the Postgres instance named by DATABASE_URL,
+// running the real embedded migrations against it, and truncates its
+// tables so each test starts from a clean slate. It skips the test (rather
+// than failing) when DATABASE_URL isn't set, since these tests require a
+// real database service (provided in CI) and must not touch the production
+// database or fail a run on a machine without one configured.
+func setupTestDB(t *testing.T) *db.DB {
+	t.Helper()
+	url := os.Getenv("DATABASE_URL")
+	if url == "" {
+		t.Skip("DATABASE_URL not set; skipping Postgres integration test (CI provides a Postgres service for this)")
+	}
+
+	ctx := context.Background()
+	database, err := db.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("connect to test database: %v", err)
+	}
+	t.Cleanup(database.Close)
+
+	if _, err := database.Pool().Exec(ctx, "TRUNCATE events, bounties RESTART IDENTITY CASCADE"); err != nil {
+		t.Fatalf("truncate tables: %v", err)
+	}
+	return database
+}
+
+// contractEvent builds a ContractEvent directly (decoding real event XDR
+// into this shape is covered separately by internal/stellar's decoder
+// tests; these tests focus on processEvent's database behavior).
+func contractEvent(id, eventType string, bountyID, ledger uint64, payload map[string]any) stellar.ContractEvent {
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	return stellar.ContractEvent{
+		ID: id, Type: eventType, BountyID: bountyID, Ledger: ledger, TxHash: "deadbeef", Payload: payload,
+	}
+}
+
+// --- fake contract RPC server (serves one canned get_bounty response) ---
+
+type fakeContractBounty struct {
+	owner, title, description, token string
+	amount                            uint64
+	status                            string // contract variant name, e.g. "Open"
+	claimant                          *string
+	createdAt, claimDeadline          uint64
+}
+
+// newFakeContractServer starts an httptest server that answers any
+// simulateTransaction call with b encoded the same way a real get_bounty
+// simulation result is shaped (verified against live testnet in
+// internal/stellar's tests): an ScVal map with Symbol keys, sorted
+// alphabetically by field name.
+func newFakeContractServer(t *testing.T, b fakeContractBounty) *httptest.Server {
+	t.Helper()
+	bountyXdr := mustBountyXDR(t, b)
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result": map[string]any{
+				"latestLedger": 100,
+				"results": []map[string]any{
+					{"xdr": bountyXdr},
+				},
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+}
+
+func mustBountyXDR(t *testing.T, b fakeContractBounty) string {
+	t.Helper()
+
+	entry := func(key string, val xdr.ScVal) xdr.ScMapEntry {
+		k := xdr.ScSymbol(key)
+		return xdr.ScMapEntry{Key: xdr.ScVal{Type: xdr.ScValTypeScvSymbol, Sym: &k}, Val: val}
+	}
+
+	claimantVal := xdr.ScVal{Type: xdr.ScValTypeScvVoid}
+	if b.claimant != nil {
+		claimantVal = scvAddr(t, *b.claimant)
+	}
+
+	m := xdr.ScMap{
+		entry("amount", scvI128Val(0, b.amount)),
+		entry("claim_deadline", scvU64Val(b.claimDeadline)),
+		entry("claimant", claimantVal),
+		entry("created_at", scvU64Val(b.createdAt)),
+		entry("description", scvStrVal(b.description)),
+		entry("id", scvU64Val(1)),
+		entry("owner", scvAddr(t, b.owner)),
+		entry("status", scvVecVal(scvSymVal(b.status))),
+		entry("title", scvStrVal(b.title)),
+		entry("token", scvAddr(t, b.token)),
+	}
+	mPtr := &m
+	return mustB64XDR(t, xdr.ScVal{Type: xdr.ScValTypeScvMap, Map: &mPtr})
+}
+
+func mustB64XDR(t *testing.T, v xdr.ScVal) string {
+	t.Helper()
+	raw, err := v.MarshalBinary()
+	if err != nil {
+		t.Fatalf("marshal scval: %v", err)
+	}
+	return base64.StdEncoding.EncodeToString(raw)
+}
+
+func scvSymVal(s string) xdr.ScVal {
+	sym := xdr.ScSymbol(s)
+	return xdr.ScVal{Type: xdr.ScValTypeScvSymbol, Sym: &sym}
+}
+
+func scvU64Val(v uint64) xdr.ScVal {
+	u := xdr.Uint64(v)
+	return xdr.ScVal{Type: xdr.ScValTypeScvU64, U64: &u}
+}
+
+func scvStrVal(s string) xdr.ScVal {
+	str := xdr.ScString(s)
+	return xdr.ScVal{Type: xdr.ScValTypeScvString, Str: &str}
+}
+
+func scvI128Val(hi int64, lo uint64) xdr.ScVal {
+	parts := xdr.Int128Parts{Hi: xdr.Int64(hi), Lo: xdr.Uint64(lo)}
+	return xdr.ScVal{Type: xdr.ScValTypeScvI128, I128: &parts}
+}
+
+func scvVecVal(vals ...xdr.ScVal) xdr.ScVal {
+	vec := xdr.ScVec(vals)
+	vecPtr := &vec
+	return xdr.ScVal{Type: xdr.ScValTypeScvVec, Vec: &vecPtr}
+}
+
+func scvAddr(t *testing.T, address string) xdr.ScVal {
+	t.Helper()
+	var scAddr xdr.ScAddress
+	if strings.HasPrefix(address, "C") {
+		raw, err := strkey.Decode(strkey.VersionByteContract, address)
+		if err != nil {
+			t.Fatalf("decode contract address: %v", err)
+		}
+		var h xdr.Hash
+		copy(h[:], raw)
+		scAddr, err = xdr.NewScAddress(xdr.ScAddressTypeScAddressTypeContract, xdr.ContractId(h))
+		if err != nil {
+			t.Fatalf("new sc address: %v", err)
+		}
+	} else {
+		accountID, err := xdr.AddressToAccountId(address)
+		if err != nil {
+			t.Fatalf("address to account id: %v", err)
+		}
+		scAddr, err = xdr.NewScAddress(xdr.ScAddressTypeScAddressTypeAccount, accountID)
+		if err != nil {
+			t.Fatalf("new sc address: %v", err)
+		}
+	}
+	return xdr.ScVal{Type: xdr.ScValTypeScvAddress, Address: &scAddr}
+}
+
+// --- integration tests ---
+
+func TestProcessEvent_PostedOnEmptyDB(t *testing.T) {
+	database := setupTestDB(t)
+	ctx := context.Background()
+
+	owner, err := keypair.Random()
+	if err != nil {
+		t.Fatalf("generate owner keypair: %v", err)
+	}
+
+	server := newFakeContractServer(t, fakeContractBounty{
+		owner: owner.Address(), title: "Fix the bug", description: "A real bug, not a placeholder",
+		token: testTokenAddr, amount: 5_000_000, status: "Open", createdAt: 100,
+	})
+	defer server.Close()
+	rpc := stellar.NewClient(server.URL, testTokenAddr, testPassphrase)
+
+	evt := contractEvent("evt-1", "posted", 1, 100, nil)
+	if err := processEvent(ctx, database, rpc, evt); err != nil {
+		t.Fatalf("processEvent: %v", err)
+	}
+
+	b, err := database.GetBounty(ctx, 1)
+	if err != nil {
+		t.Fatalf("GetBounty: %v", err)
+	}
+	if b.Title != "Fix the bug" || b.Description != "A real bug, not a placeholder" {
+		t.Errorf("title/description not read from the contract: %+v", b)
+	}
+	if b.Owner != owner.Address() {
+		t.Errorf("owner = %q, want %q", b.Owner, owner.Address())
+	}
+	if b.Status != "open" {
+		t.Errorf("status = %q, want open", b.Status)
+	}
+	if b.Claimant != nil {
+		t.Errorf("claimant = %v, want nil", *b.Claimant)
+	}
+
+	events, err := database.ListEventsByBounty(ctx, 1)
+	if err != nil {
+		t.Fatalf("ListEventsByBounty: %v", err)
+	}
+	if len(events) != 1 || events[0].EventID != "evt-1" || events[0].EventType != "posted" {
+		t.Fatalf("unexpected events: %+v", events)
+	}
+}
+
+func TestProcessEvent_FullSequence_Completed(t *testing.T) {
+	database := setupTestDB(t)
+	ctx := context.Background()
+
+	owner, _ := keypair.Random()
+	claimant, _ := keypair.Random()
+
+	server := newFakeContractServer(t, fakeContractBounty{
+		owner: owner.Address(), title: "T", description: "D",
+		token: testTokenAddr, amount: 1_000, status: "Open",
+	})
+	defer server.Close()
+	rpc := stellar.NewClient(server.URL, testTokenAddr, testPassphrase)
+
+	process := func(evt stellar.ContractEvent) {
+		if err := processEvent(ctx, database, rpc, evt); err != nil {
+			t.Fatalf("processEvent %s: %v", evt.ID, err)
+		}
+	}
+	process(contractEvent("evt-1", "posted", 2, 100, nil))
+	process(contractEvent("evt-2", "claimed", 2, 101, map[string]any{"claimant": claimant.Address()}))
+	process(contractEvent("evt-3", "completed", 2, 102, nil))
+
+	b, err := database.GetBounty(ctx, 2)
+	if err != nil {
+		t.Fatalf("GetBounty: %v", err)
+	}
+	if b.Status != "completed" {
+		t.Errorf("status = %q, want completed", b.Status)
+	}
+	if b.Claimant == nil || *b.Claimant != claimant.Address() {
+		t.Errorf("claimant = %v, want %s (must be preserved through completion)", b.Claimant, claimant.Address())
+	}
+
+	events, err := database.ListEventsByBounty(ctx, 2)
+	if err != nil {
+		t.Fatalf("ListEventsByBounty: %v", err)
+	}
+	if len(events) != 3 {
+		t.Fatalf("got %d events, want 3 (posted, claimed, completed)", len(events))
+	}
+}
+
+func TestProcessEvent_Cancelled_ClearsClaimant(t *testing.T) {
+	database := setupTestDB(t)
+	ctx := context.Background()
+
+	owner, _ := keypair.Random()
+	claimant, _ := keypair.Random()
+
+	server := newFakeContractServer(t, fakeContractBounty{
+		owner: owner.Address(), title: "T", description: "D",
+		token: testTokenAddr, amount: 1_000, status: "Open",
+	})
+	defer server.Close()
+	rpc := stellar.NewClient(server.URL, testTokenAddr, testPassphrase)
+
+	process := func(evt stellar.ContractEvent) {
+		if err := processEvent(ctx, database, rpc, evt); err != nil {
+			t.Fatalf("processEvent %s: %v", evt.ID, err)
+		}
+	}
+	process(contractEvent("evt-1", "posted", 3, 100, nil))
+	process(contractEvent("evt-2", "claimed", 3, 101, map[string]any{"claimant": claimant.Address()}))
+	process(contractEvent("evt-3", "cancelled", 3, 102, nil))
+
+	b, err := database.GetBounty(ctx, 3)
+	if err != nil {
+		t.Fatalf("GetBounty: %v", err)
+	}
+	if b.Status != "cancelled" {
+		t.Errorf("status = %q, want cancelled", b.Status)
+	}
+	if b.Claimant != nil {
+		t.Errorf("claimant = %v, want nil (the contract clears the claimant on cancellation)", *b.Claimant)
+	}
+}
+
+func TestProcessEvent_SameBatchTwice_Idempotent(t *testing.T) {
+	database := setupTestDB(t)
+	ctx := context.Background()
+
+	owner, _ := keypair.Random()
+	claimant, _ := keypair.Random()
+
+	server := newFakeContractServer(t, fakeContractBounty{
+		owner: owner.Address(), title: "T", description: "D",
+		token: testTokenAddr, amount: 1_000, status: "Open",
+	})
+	defer server.Close()
+	rpc := stellar.NewClient(server.URL, testTokenAddr, testPassphrase)
+
+	batch := []stellar.ContractEvent{
+		contractEvent("evt-1", "posted", 4, 100, nil),
+		contractEvent("evt-2", "claimed", 4, 101, map[string]any{"claimant": claimant.Address()}),
+	}
+
+	processBatch := func() {
+		for _, evt := range batch {
+			if err := processEvent(ctx, database, rpc, evt); err != nil {
+				t.Fatalf("processEvent %s: %v", evt.ID, err)
+			}
+		}
+	}
+	processBatch()
+	processBatch() // reprocessing the same batch must change nothing
+
+	b, err := database.GetBounty(ctx, 4)
+	if err != nil {
+		t.Fatalf("GetBounty: %v", err)
+	}
+	if b.Status != "claimed" || b.Claimant == nil || *b.Claimant != claimant.Address() {
+		t.Errorf("unexpected bounty state after reprocessing the same batch: %+v", b)
+	}
+
+	events, err := database.ListEventsByBounty(ctx, 4)
+	if err != nil {
+		t.Fatalf("ListEventsByBounty: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("got %d events after processing the same batch twice, want 2 (no duplicates)", len(events))
+	}
+}
+
+// --- multi-window catch-up (the 10,000-ledger-per-request scan cap) ---
+//
+// stellar-rpc scans at most 10,000 ledgers per getEvents request, regardless
+// of how many events matched (https://github.com/stellar/stellar-rpc/issues/275).
+// On an empty database starting ~120,000 ledgers behind the tip, a single
+// request only ever covers the first 10,000 of those, and a short/empty
+// page from that one request is not proof the rest of the range has no
+// events. windowEndCursorForTest/decodeTestCursorLedger build and read
+// cursors in stellar-rpc's real format so this test exercises the
+// production cursor-decoding code, not a shortcut.
+
+// windowEndCursorForTest builds a cursor in the same "window end" shape
+// stellar-rpc returns when a request's scan reaches the end of its window
+// with fewer than the requested limit of matching events.
+func windowEndCursorForTest(ledger uint64) string {
+	id := toid.New(int32(ledger), toid.TransactionMask, toid.OperationMask)
+	return fmt.Sprintf("%019d-%010d", id.ToInt64(), uint32(math.MaxUint32))
+}
+
+func decodeTestCursorLedger(t *testing.T, cursor string) uint64 {
+	t.Helper()
+	toidPart, _, ok := strings.Cut(cursor, "-")
+	if !ok {
+		t.Fatalf("malformed test cursor %q", cursor)
+	}
+	toidVal, err := strconv.ParseInt(toidPart, 10, 64)
+	if err != nil {
+		t.Fatalf("malformed test cursor %q: %v", cursor, err)
+	}
+	return uint64(toid.Parse(toidVal).LedgerSequence)
+}
+
+func fakeRawPostedEvent(t *testing.T, bountyID, ledger uint64, id, owner, token string) map[string]any {
+	t.Helper()
+	topic0 := mustB64XDR(t, scvSymVal("posted"))
+	topic1 := mustB64XDR(t, scvU64Val(bountyID))
+	value := mustB64XDR(t, scvVecVal(
+		scvAddr(t, owner),
+		scvI128Val(0, 5_000_000),
+		scvAddr(t, token),
+		scvU64Val(999999),
+	))
+	return map[string]any{
+		"type":   "contract",
+		"ledger": ledger,
+		"txHash": "deadbeef",
+		"id":     id,
+		"topic":  []string{topic0, topic1},
+		"value":  value,
+	}
+}
+
+// multiWindowFakeRPC emulates stellar-rpc's real getEvents behavior closely
+// enough to exercise the 10,000-ledger scan cap: each request scans at most
+// ledgerScanCap ledgers from its effective start (the given startLedger, or
+// one past the ledger encoded in the given cursor), and returns a
+// window-end cursor (decodable the same way a real one is) whenever the
+// scan reaches the end of that window without filling the page — which is
+// exactly what happens here, since there is only ever one matching event.
+type multiWindowFakeRPC struct {
+	t            *testing.T
+	eventLedger  uint64
+	eventID      string
+	bountyID     uint64
+	owner        string
+	token        string
+	latestLedger uint64
+	oldestLedger uint64
+	bountyXdr    string
+	requestCount int
+}
+
+const fakeLedgerScanCap = 10000
+
+func (f *multiWindowFakeRPC) server() *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			f.t.Fatalf("decode request: %v", err)
+		}
+		switch body["method"] {
+		case "getHealth":
+			f.writeResult(w, map[string]any{
+				"status": "healthy", "latestLedger": f.latestLedger, "oldestLedger": f.oldestLedger, "ledgerRetentionWindow": 120960,
+			})
+		case "simulateTransaction":
+			f.writeResult(w, map[string]any{
+				"latestLedger": f.latestLedger,
+				"results":      []map[string]any{{"xdr": f.bountyXdr}},
+			})
+		case "getEvents":
+			f.requestCount++
+			params, _ := body["params"].(map[string]any)
+			pagination, _ := params["pagination"].(map[string]any)
+			cursorStr, _ := pagination["cursor"].(string)
+
+			var effectiveStart uint64
+			if cursorStr != "" {
+				effectiveStart = decodeTestCursorLedger(f.t, cursorStr) + 1
+			} else if sl, ok := params["startLedger"].(float64); ok {
+				effectiveStart = uint64(sl)
+			}
+
+			endLedger := effectiveStart + fakeLedgerScanCap
+			if tip := f.latestLedger + 1; endLedger > tip {
+				endLedger = tip
+			}
+
+			var events []map[string]any
+			if f.eventLedger >= effectiveStart && f.eventLedger < endLedger {
+				events = append(events, fakeRawPostedEvent(f.t, f.bountyID, f.eventLedger, f.eventID, f.owner, f.token))
+			}
+			cursor := windowEndCursorForTest(endLedger - 1)
+
+			f.writeResult(w, map[string]any{
+				"events":       events,
+				"cursor":       cursor,
+				"latestLedger": f.latestLedger,
+				"oldestLedger": f.oldestLedger,
+			})
+		default:
+			f.t.Fatalf("unexpected method: %v", body["method"])
+		}
+	}))
+}
+
+func (f *multiWindowFakeRPC) writeResult(w http.ResponseWriter, result any) {
+	f.t.Helper()
+	resp := map[string]any{"jsonrpc": "2.0", "id": 1, "result": result}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(resp); err != nil {
+		f.t.Fatalf("encode response: %v", err)
+	}
+}
+
+// TestTick_MultiWindowCatchUp_NoSkippedEvents reproduces the bug: on an
+// empty database starting well behind the RPC node's tip, the one matching
+// event sits more than 25,000 ledgers after the start — past the first two
+// 10,000-ledger scan windows, which both come back empty. A tick must keep
+// scanning window by window until it actually reaches the node's latest
+// ledger, not stop (and wrongly advance its cursor to latestLedger) just
+// because one request's page was short.
+func TestTick_MultiWindowCatchUp_NoSkippedEvents(t *testing.T) {
+	database := setupTestDB(t)
+	ctx := context.Background()
+
+	owner, _ := keypair.Random()
+	const (
+		startLedger  = 100000
+		eventLedger  = 125001 // 25,001 ledgers after start: past two full 10,000-ledger windows
+		latestLedger = 132000 // four windows: [100000,110000) [110000,120000) [120000,130000) [130000,132001)
+		bountyID     = 42
+	)
+
+	fake := &multiWindowFakeRPC{
+		t:            t,
+		eventLedger:  eventLedger,
+		eventID:      "evt-posted-42",
+		bountyID:     bountyID,
+		owner:        owner.Address(),
+		token:        testTokenAddr,
+		latestLedger: latestLedger,
+		oldestLedger: 1,
+		bountyXdr: mustBountyXDR(t, fakeContractBounty{
+			owner: owner.Address(), title: "Multi-window bounty", description: "D",
+			token: testTokenAddr, amount: 5_000_000, status: "Open", createdAt: eventLedger,
+		}),
+	}
+	server := fake.server()
+	defer server.Close()
+
+	rpc := stellar.NewClient(server.URL, testTokenAddr, testPassphrase)
+	idx := New(database, rpc, startLedger)
+
+	if err := idx.tick(ctx); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+
+	if fake.requestCount < 4 {
+		t.Errorf("getEvents was called %d times, want at least 4 (one per 10,000-ledger window up to the tip) — a short/empty page must not be treated as fully caught up", fake.requestCount)
+	}
+
+	b, err := database.GetBounty(ctx, bountyID)
+	if err != nil {
+		t.Fatalf("GetBounty: %v (the event at ledger %d, %d ledgers past the start, was skipped instead of being scanned in a later window)", err, eventLedger, eventLedger-startLedger)
+	}
+	if b.Title != "Multi-window bounty" {
+		t.Errorf("unexpected bounty: %+v", b)
+	}
+
+	lastLedger, err := GetLastLedger(ctx, database)
+	if err != nil {
+		t.Fatalf("GetLastLedger: %v", err)
+	}
+	if lastLedger != latestLedger {
+		t.Errorf("saved cursor = %d, want %d (should reach the RPC node's actual tip, not stop early)", lastLedger, latestLedger)
+	}
+}

@@ -21,3 +21,20 @@ func UpdateLastLedgerTx(ctx context.Context, tx pgx.Tx, ledger uint64) error {
 	_, err := tx.Exec(ctx, query, ledger)
 	return err
 }
+
+// SaveLastLedger commits ledger as the last processed ledger in its own
+// transaction. Used to checkpoint progress during a long catch-up (which
+// may span many getEvents calls), so a crash partway through resumes from
+// the last checkpoint instead of rescanning everything already confirmed
+// scanned.
+func SaveLastLedger(ctx context.Context, database *db.DB, ledger uint64) error {
+	tx, err := database.Pool().Begin(ctx)
+	if err != nil {
+		return err
+	}
+	if err := UpdateLastLedgerTx(ctx, tx, ledger); err != nil {
+		_ = tx.Rollback(ctx)
+		return err
+	}
+	return tx.Commit(ctx)
+}

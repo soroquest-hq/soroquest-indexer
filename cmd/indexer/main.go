@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 
 	"github.com/joho/godotenv"
@@ -40,7 +41,15 @@ func main() {
 	)
 
 	// Ingestion loop (runs in background)
-	indexer := ingest.New(database, stellarClient) // 5 second poll interval
+	startLedger := uint64(0)
+	if raw := os.Getenv("START_LEDGER"); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			log.Fatalf("START_LEDGER %q is not a valid non-negative integer: %v", raw, err)
+		}
+		startLedger = v
+	}
+	indexer := ingest.New(database, stellarClient, startLedger) // 5 second poll interval
 	go func() {
 		if err := indexer.Run(ctx); err != nil {
 			log.Printf("ingest: %v", err)
