@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/stellar/go/keypair"
 	"github.com/stellar/go/strkey"
+	"github.com/stellar/go/toid"
 	"github.com/stellar/go/txnbuild"
 	"github.com/stellar/go/xdr"
 )
@@ -25,12 +28,38 @@ type ContractEvent struct {
 	Payload  map[string]any // decoded event data
 }
 
-// EventsPage is the result of a (possibly multi-request, paginated) call to GetEvents.
+// EventsPage is the result of one getEvents RPC call — at most one page.
+// stellar-rpc scans at most 10,000 ledgers per request regardless of how
+// many events matched (https://github.com/stellar/stellar-rpc/issues/275),
+// so a single call can return few or no events while still leaving most of
+// the caller's requested range unscanned. Callers must keep calling
+// GetEvents, feeding back Cursor, until ScannedThroughLedger reaches
+// LatestLedger — a short page is NOT by itself proof the whole window (or
+// even the caller's intended range) was covered.
 type EventsPage struct {
 	Events []ContractEvent
-	// LatestLedger is the ledger the RPC node had most recently ingested as of the
-	// last page of this call. Events have been fetched exhaustively up to this
-	// ledger, so it is always safe to advance the ingestion cursor to it.
+	// Cursor to pass to the next call's cursor argument, to continue from
+	// exactly where this page left off.
+	Cursor string
+	// ScannedThroughLedger is the ledger this call's scan has verifiably
+	// covered up to and including. It is decoded from Cursor and is only
+	// meaningful when Full is false: stellar-rpc returns a "window end"
+	// cursor (whose ledger component is the last ledger it scanned) only
+	// when a request's result has fewer events than the requested limit,
+	// which is precisely when the whole requested window was scanned
+	// (capped at 10,000 ledgers or the node's retention tip, whichever
+	// comes first). When Full is true, the returned cursor instead points
+	// at the last event returned, which says nothing about how far the
+	// scan actually got, so ScannedThroughLedger is 0 in that case.
+	ScannedThroughLedger uint64
+	// Full reports whether this page returned exactly the requested
+	// limit's worth of events, meaning more matching events may exist
+	// before the scan window ends and the caller must keep paginating
+	// with Cursor without assuming anything about scan coverage yet.
+	Full bool
+	// LatestLedger is the RPC node's current latest ledger — its retention
+	// tip, not this call's scan progress. The scan has only actually
+	// reached it once ScannedThroughLedger >= LatestLedger.
 	LatestLedger uint64
 	// OldestLedger is the oldest ledger retained by the RPC node as of this call.
 	OldestLedger uint64
@@ -172,58 +201,95 @@ func (c *Client) doRPC(ctx context.Context, method string, params any, v any) er
 	return nil
 }
 
-// GetEvents fetches all contract events from fromLedger onwards, following
-// pagination via the RPC cursor until the window is exhausted. The returned
-// EventsPage.LatestLedger marks how far the window has been fully covered, so
-// callers can safely advance their ingestion cursor to it.
-func (c *Client) GetEvents(ctx context.Context, fromLedger uint64) (EventsPage, error) {
-	var all []ContractEvent
+// GetEvents fetches one page of contract events. On the first call for a
+// given starting position, pass fromLedger and an empty cursor; to continue
+// from where a previous call left off, pass the previous EventsPage.Cursor
+// and fromLedger is ignored (the RPC rejects startLedger and cursor
+// together).
+//
+// stellar-rpc scans at most 10,000 ledgers per request
+// (https://github.com/stellar/stellar-rpc/issues/275), so one call is not
+// guaranteed to reach the caller's intended end of range, even if it
+// returns no events at all. Callers must loop, feeding EventsPage.Cursor
+// back in, until EventsPage.ScannedThroughLedger reaches
+// EventsPage.LatestLedger.
+func (c *Client) GetEvents(ctx context.Context, fromLedger uint64, cursor string) (EventsPage, error) {
+	params := getEventsParams{
+		Filters: []eventFilter{
+			{Type: "contract", ContractIDs: []string{c.contractID}},
+		},
+		Pagination: eventsPagination{Limit: eventsPageLimit},
+	}
+	if cursor != "" {
+		params.Pagination.Cursor = cursor
+	} else {
+		params.StartLedger = fromLedger
+	}
+
 	var page getEventsResult
-	cursor := ""
-	useCursor := false
+	if err := c.doRPC(ctx, "getEvents", params, &page); err != nil {
+		return EventsPage{}, err
+	}
 
-	for {
-		params := getEventsParams{
-			Filters: []eventFilter{
-				{Type: "contract", ContractIDs: []string{c.contractID}},
-			},
-			Pagination: eventsPagination{Limit: eventsPageLimit},
+	events := make([]ContractEvent, 0, len(page.Events))
+	for _, raw := range page.Events {
+		if raw.Type != "contract" {
+			continue
 		}
-		if useCursor {
-			params.Pagination.Cursor = cursor
-		} else {
-			params.StartLedger = fromLedger
+		evt, err := DecodeEvent(raw.Topic, raw.Value, raw.Ledger, raw.TxHash, raw.ID)
+		if err != nil {
+			return EventsPage{}, fmt.Errorf("decode event %s: %w", raw.ID, err)
 		}
+		events = append(events, evt)
+	}
 
-		if err := c.doRPC(ctx, "getEvents", params, &page); err != nil {
-			return EventsPage{}, err
+	full := len(page.Events) == eventsPageLimit
+	var scannedThrough uint64
+	if !full {
+		// Fewer events than the limit means stellar-rpc scanned this
+		// entire request's window (not cut short by the limit), so its
+		// returned cursor is a "window end" cursor: its ledger component
+		// is the last ledger actually scanned, whether or not any event
+		// matched there. See decodeCursorLedger.
+		ledger, err := decodeCursorLedger(page.Cursor)
+		if err != nil {
+			return EventsPage{}, fmt.Errorf("decode cursor %q: %w", page.Cursor, err)
 		}
-
-		for _, raw := range page.Events {
-			if raw.Type != "contract" {
-				continue
-			}
-			evt, err := DecodeEvent(raw.Topic, raw.Value, raw.Ledger, raw.TxHash, raw.ID)
-			if err != nil {
-				return EventsPage{}, fmt.Errorf("decode event %s: %w", raw.ID, err)
-			}
-			all = append(all, evt)
-		}
-
-		if len(page.Events) < eventsPageLimit {
-			// Last page: the window has been scanned exhaustively up to
-			// page.LatestLedger as of this call.
-			break
-		}
-		cursor = page.Cursor
-		useCursor = true
+		scannedThrough = ledger
 	}
 
 	return EventsPage{
-		Events:       all,
-		LatestLedger: page.LatestLedger,
-		OldestLedger: page.OldestLedger,
+		Events:               events,
+		Cursor:                page.Cursor,
+		ScannedThroughLedger: scannedThrough,
+		Full:                 full,
+		LatestLedger:         page.LatestLedger,
+		OldestLedger:         page.OldestLedger,
 	}, nil
+}
+
+// decodeCursorLedger extracts the ledger sequence encoded in a getEvents
+// cursor string. Per stellar-rpc's cursor format (SEP-35's "TOID" packing
+// ledger/transaction-order/operation-order into a signed int64, here
+// formatted as "<19-digit TOID>-<10-digit event index>"), confirmed against
+// stellar-rpc's source
+// (cmd/stellar-rpc/internal/methods/get_events.go: the window-end cursor on
+// a short page sets Ledger = endLedger-1, i.e. the last ledger actually
+// scanned) and the Cursor type's String()/ParseCursor in the Stellar Go SDK.
+func decodeCursorLedger(cursor string) (uint64, error) {
+	toidPart, _, ok := strings.Cut(cursor, "-")
+	if !ok {
+		return 0, fmt.Errorf("malformed cursor %q: missing '-'", cursor)
+	}
+	toidVal, err := strconv.ParseInt(toidPart, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("malformed cursor %q: %w", cursor, err)
+	}
+	id := toid.Parse(toidVal)
+	if id.LedgerSequence < 0 {
+		return 0, fmt.Errorf("malformed cursor %q: negative ledger", cursor)
+	}
+	return uint64(id.LedgerSequence), nil
 }
 
 // GetHealth reports the RPC node's current ledger range, used to clamp the

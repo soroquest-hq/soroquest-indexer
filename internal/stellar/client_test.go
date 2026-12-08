@@ -3,12 +3,24 @@ package stellar
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/stellar/go/toid"
 	"github.com/stellar/go/xdr"
 )
+
+// windowEndCursor builds a cursor string in the same "window end" shape
+// stellar-rpc returns when a request's scan reaches the end of its window
+// with fewer than the requested limit of matching events: the maximum
+// possible tx/op/event position within the given ledger. See
+// client.go's decodeCursorLedger.
+func windowEndCursor(ledger uint64) string {
+	id := toid.New(int32(ledger), toid.TransactionMask, toid.OperationMask)
+	return fmt.Sprintf("%019d-%010d", id.ToInt64(), uint32(math.MaxUint32))
+}
 
 // fakeRawEvent builds one "contract" event in the shape the real RPC returns:
 // ledger as a JSON number, value as a plain base64 string (not an {xdr: ...}
@@ -59,7 +71,7 @@ func TestClient_GetEvents_SinglePage(t *testing.T) {
 
 		writeRPCResult(t, w, map[string]any{
 			"events":       []map[string]any{fakeRawEvent(t, 1, 100, "evt-1")},
-			"cursor":       "evt-1",
+			"cursor":       windowEndCursor(149),
 			"latestLedger": 150,
 			"oldestLedger": 1,
 		})
@@ -67,7 +79,7 @@ func TestClient_GetEvents_SinglePage(t *testing.T) {
 	defer server.Close()
 
 	c := NewClient(server.URL, "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC", "Test SDF Network ; September 2015")
-	page, err := c.GetEvents(t.Context(), 50)
+	page, err := c.GetEvents(t.Context(), 50, "")
 	if err != nil {
 		t.Fatalf("GetEvents: %v", err)
 	}
@@ -77,6 +89,12 @@ func TestClient_GetEvents_SinglePage(t *testing.T) {
 	if page.Events[0].BountyID != 1 || page.Events[0].Type != "claimed" {
 		t.Errorf("unexpected event: %+v", page.Events[0])
 	}
+	if page.Full {
+		t.Errorf("Full = true, want false (fewer events than the limit)")
+	}
+	if page.ScannedThroughLedger != 149 {
+		t.Errorf("ScannedThroughLedger = %d, want 149 (decoded from the window-end cursor)", page.ScannedThroughLedger)
+	}
 	if page.LatestLedger != 150 {
 		t.Errorf("LatestLedger = %d, want 150", page.LatestLedger)
 	}
@@ -85,10 +103,12 @@ func TestClient_GetEvents_SinglePage(t *testing.T) {
 	}
 }
 
-// TestClient_GetEvents_Pagination verifies that a full first page (length ==
-// the request limit) triggers a follow-up request using the cursor, with
-// startLedger omitted, and that events from every page are returned.
-func TestClient_GetEvents_Pagination(t *testing.T) {
+// TestClient_GetEvents_FullPageRequiresFollowUpCursor verifies that a full
+// page (length == the request limit) is reported as Full, with no claim
+// about scan coverage (ScannedThroughLedger == 0), and that a second call
+// using its cursor continues from exactly where it left off (omitting
+// startLedger) and correctly reports its own window-end cursor.
+func TestClient_GetEvents_FullPageRequiresFollowUpCursor(t *testing.T) {
 	requestCount := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestCount++
@@ -125,7 +145,7 @@ func TestClient_GetEvents_Pagination(t *testing.T) {
 			}
 			writeRPCResult(t, w, map[string]any{
 				"events":       []map[string]any{fakeRawEvent(t, 9999, 200, "evt-last")},
-				"cursor":       "evt-last",
+				"cursor":       windowEndCursor(499),
 				"latestLedger": 500,
 				"oldestLedger": 1,
 			})
@@ -137,22 +157,36 @@ func TestClient_GetEvents_Pagination(t *testing.T) {
 	defer server.Close()
 
 	c := NewClient(server.URL, "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC", "Test SDF Network ; September 2015")
-	page, err := c.GetEvents(t.Context(), 1)
+
+	page1, err := c.GetEvents(t.Context(), 1, "")
 	if err != nil {
-		t.Fatalf("GetEvents: %v", err)
+		t.Fatalf("GetEvents (first page): %v", err)
+	}
+	if !page1.Full {
+		t.Errorf("Full = false, want true (the page returned exactly the request limit)")
+	}
+	if len(page1.Events) != eventsPageLimit {
+		t.Fatalf("got %d events, want %d", len(page1.Events), eventsPageLimit)
+	}
+	if page1.ScannedThroughLedger != 0 {
+		t.Errorf("ScannedThroughLedger = %d, want 0 (a full page's cursor points at its last event, not a scan boundary)", page1.ScannedThroughLedger)
+	}
+
+	page2, err := c.GetEvents(t.Context(), 0, page1.Cursor)
+	if err != nil {
+		t.Fatalf("GetEvents (follow-up page): %v", err)
 	}
 	if requestCount != 2 {
-		t.Fatalf("expected exactly 2 requests (one full page, one partial), got %d", requestCount)
+		t.Fatalf("expected exactly 2 requests, got %d", requestCount)
 	}
-	if len(page.Events) != eventsPageLimit+1 {
-		t.Fatalf("got %d events across pages, want %d (no event skipped or dropped)", len(page.Events), eventsPageLimit+1)
+	if len(page2.Events) != 1 || page2.Events[0].BountyID != 9999 {
+		t.Fatalf("unexpected follow-up page: %+v", page2.Events)
 	}
-	last := page.Events[len(page.Events)-1]
-	if last.BountyID != 9999 {
-		t.Errorf("last event bounty id = %d, want 9999 (events from the second page are missing)", last.BountyID)
+	if page2.Full {
+		t.Errorf("Full = true, want false")
 	}
-	if page.LatestLedger != 500 {
-		t.Errorf("LatestLedger = %d, want 500", page.LatestLedger)
+	if page2.ScannedThroughLedger != 499 {
+		t.Errorf("ScannedThroughLedger = %d, want 499", page2.ScannedThroughLedger)
 	}
 }
 
@@ -177,7 +211,7 @@ func TestClient_GetEvents_DecodeErrorPropagates(t *testing.T) {
 	defer server.Close()
 
 	c := NewClient(server.URL, "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC", "Test SDF Network ; September 2015")
-	_, err := c.GetEvents(t.Context(), 1)
+	_, err := c.GetEvents(t.Context(), 1, "")
 	if err == nil {
 		t.Fatal("expected a decode error to propagate instead of being silently skipped")
 	}
@@ -192,7 +226,7 @@ func TestClient_GetEvents_RPCError(t *testing.T) {
 	defer server.Close()
 
 	c := NewClient(server.URL, "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC", "Test SDF Network ; September 2015")
-	_, err := c.GetEvents(t.Context(), 1)
+	_, err := c.GetEvents(t.Context(), 1, "")
 	if err == nil {
 		t.Fatal("expected rpc-level error to be returned")
 	}
