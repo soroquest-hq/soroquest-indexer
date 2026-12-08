@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -14,6 +17,7 @@ import (
 	"github.com/soroquest-hq/soroquest-indexer/internal/stellar"
 	"github.com/stellar/go/keypair"
 	"github.com/stellar/go/strkey"
+	"github.com/stellar/go/toid"
 	"github.com/stellar/go/xdr"
 )
 
@@ -360,5 +364,204 @@ func TestProcessEvent_SameBatchTwice_Idempotent(t *testing.T) {
 	}
 	if len(events) != 2 {
 		t.Fatalf("got %d events after processing the same batch twice, want 2 (no duplicates)", len(events))
+	}
+}
+
+// --- multi-window catch-up (the 10,000-ledger-per-request scan cap) ---
+//
+// stellar-rpc scans at most 10,000 ledgers per getEvents request, regardless
+// of how many events matched (https://github.com/stellar/stellar-rpc/issues/275).
+// On an empty database starting ~120,000 ledgers behind the tip, a single
+// request only ever covers the first 10,000 of those, and a short/empty
+// page from that one request is not proof the rest of the range has no
+// events. windowEndCursorForTest/decodeTestCursorLedger build and read
+// cursors in stellar-rpc's real format so this test exercises the
+// production cursor-decoding code, not a shortcut.
+
+// windowEndCursorForTest builds a cursor in the same "window end" shape
+// stellar-rpc returns when a request's scan reaches the end of its window
+// with fewer than the requested limit of matching events.
+func windowEndCursorForTest(ledger uint64) string {
+	id := toid.New(int32(ledger), toid.TransactionMask, toid.OperationMask)
+	return fmt.Sprintf("%019d-%010d", id.ToInt64(), uint32(math.MaxUint32))
+}
+
+func decodeTestCursorLedger(t *testing.T, cursor string) uint64 {
+	t.Helper()
+	toidPart, _, ok := strings.Cut(cursor, "-")
+	if !ok {
+		t.Fatalf("malformed test cursor %q", cursor)
+	}
+	toidVal, err := strconv.ParseInt(toidPart, 10, 64)
+	if err != nil {
+		t.Fatalf("malformed test cursor %q: %v", cursor, err)
+	}
+	return uint64(toid.Parse(toidVal).LedgerSequence)
+}
+
+func fakeRawPostedEvent(t *testing.T, bountyID, ledger uint64, id, owner, token string) map[string]any {
+	t.Helper()
+	topic0 := mustB64XDR(t, scvSymVal("posted"))
+	topic1 := mustB64XDR(t, scvU64Val(bountyID))
+	value := mustB64XDR(t, scvVecVal(
+		scvAddr(t, owner),
+		scvI128Val(0, 5_000_000),
+		scvAddr(t, token),
+		scvU64Val(999999),
+	))
+	return map[string]any{
+		"type":   "contract",
+		"ledger": ledger,
+		"txHash": "deadbeef",
+		"id":     id,
+		"topic":  []string{topic0, topic1},
+		"value":  value,
+	}
+}
+
+// multiWindowFakeRPC emulates stellar-rpc's real getEvents behavior closely
+// enough to exercise the 10,000-ledger scan cap: each request scans at most
+// ledgerScanCap ledgers from its effective start (the given startLedger, or
+// one past the ledger encoded in the given cursor), and returns a
+// window-end cursor (decodable the same way a real one is) whenever the
+// scan reaches the end of that window without filling the page — which is
+// exactly what happens here, since there is only ever one matching event.
+type multiWindowFakeRPC struct {
+	t            *testing.T
+	eventLedger  uint64
+	eventID      string
+	bountyID     uint64
+	owner        string
+	token        string
+	latestLedger uint64
+	oldestLedger uint64
+	bountyXdr    string
+	requestCount int
+}
+
+const fakeLedgerScanCap = 10000
+
+func (f *multiWindowFakeRPC) server() *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			f.t.Fatalf("decode request: %v", err)
+		}
+		switch body["method"] {
+		case "getHealth":
+			f.writeResult(w, map[string]any{
+				"status": "healthy", "latestLedger": f.latestLedger, "oldestLedger": f.oldestLedger, "ledgerRetentionWindow": 120960,
+			})
+		case "simulateTransaction":
+			f.writeResult(w, map[string]any{
+				"latestLedger": f.latestLedger,
+				"results":      []map[string]any{{"xdr": f.bountyXdr}},
+			})
+		case "getEvents":
+			f.requestCount++
+			params, _ := body["params"].(map[string]any)
+			pagination, _ := params["pagination"].(map[string]any)
+			cursorStr, _ := pagination["cursor"].(string)
+
+			var effectiveStart uint64
+			if cursorStr != "" {
+				effectiveStart = decodeTestCursorLedger(f.t, cursorStr) + 1
+			} else if sl, ok := params["startLedger"].(float64); ok {
+				effectiveStart = uint64(sl)
+			}
+
+			endLedger := effectiveStart + fakeLedgerScanCap
+			if tip := f.latestLedger + 1; endLedger > tip {
+				endLedger = tip
+			}
+
+			var events []map[string]any
+			if f.eventLedger >= effectiveStart && f.eventLedger < endLedger {
+				events = append(events, fakeRawPostedEvent(f.t, f.bountyID, f.eventLedger, f.eventID, f.owner, f.token))
+			}
+			cursor := windowEndCursorForTest(endLedger - 1)
+
+			f.writeResult(w, map[string]any{
+				"events":       events,
+				"cursor":       cursor,
+				"latestLedger": f.latestLedger,
+				"oldestLedger": f.oldestLedger,
+			})
+		default:
+			f.t.Fatalf("unexpected method: %v", body["method"])
+		}
+	}))
+}
+
+func (f *multiWindowFakeRPC) writeResult(w http.ResponseWriter, result any) {
+	f.t.Helper()
+	resp := map[string]any{"jsonrpc": "2.0", "id": 1, "result": result}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(resp); err != nil {
+		f.t.Fatalf("encode response: %v", err)
+	}
+}
+
+// TestTick_MultiWindowCatchUp_NoSkippedEvents reproduces the bug: on an
+// empty database starting well behind the RPC node's tip, the one matching
+// event sits more than 25,000 ledgers after the start — past the first two
+// 10,000-ledger scan windows, which both come back empty. A tick must keep
+// scanning window by window until it actually reaches the node's latest
+// ledger, not stop (and wrongly advance its cursor to latestLedger) just
+// because one request's page was short.
+func TestTick_MultiWindowCatchUp_NoSkippedEvents(t *testing.T) {
+	database := setupTestDB(t)
+	ctx := context.Background()
+
+	owner, _ := keypair.Random()
+	const (
+		startLedger  = 100000
+		eventLedger  = 125001 // 25,001 ledgers after start: past two full 10,000-ledger windows
+		latestLedger = 132000 // four windows: [100000,110000) [110000,120000) [120000,130000) [130000,132001)
+		bountyID     = 42
+	)
+
+	fake := &multiWindowFakeRPC{
+		t:            t,
+		eventLedger:  eventLedger,
+		eventID:      "evt-posted-42",
+		bountyID:     bountyID,
+		owner:        owner.Address(),
+		token:        testTokenAddr,
+		latestLedger: latestLedger,
+		oldestLedger: 1,
+		bountyXdr: mustBountyXDR(t, fakeContractBounty{
+			owner: owner.Address(), title: "Multi-window bounty", description: "D",
+			token: testTokenAddr, amount: 5_000_000, status: "Open", createdAt: eventLedger,
+		}),
+	}
+	server := fake.server()
+	defer server.Close()
+
+	rpc := stellar.NewClient(server.URL, testTokenAddr, testPassphrase)
+	idx := New(database, rpc, startLedger)
+
+	if err := idx.tick(ctx); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+
+	if fake.requestCount < 4 {
+		t.Errorf("getEvents was called %d times, want at least 4 (one per 10,000-ledger window up to the tip) — a short/empty page must not be treated as fully caught up", fake.requestCount)
+	}
+
+	b, err := database.GetBounty(ctx, bountyID)
+	if err != nil {
+		t.Fatalf("GetBounty: %v (the event at ledger %d, %d ledgers past the start, was skipped instead of being scanned in a later window)", err, eventLedger, eventLedger-startLedger)
+	}
+	if b.Title != "Multi-window bounty" {
+		t.Errorf("unexpected bounty: %+v", b)
+	}
+
+	lastLedger, err := GetLastLedger(ctx, database)
+	if err != nil {
+		t.Fatalf("GetLastLedger: %v", err)
+	}
+	if lastLedger != latestLedger {
+		t.Errorf("saved cursor = %d, want %d (should reach the RPC node's actual tip, not stop early)", lastLedger, latestLedger)
 	}
 }
