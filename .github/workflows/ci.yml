@@ -10,6 +10,20 @@ jobs:
   test:
     name: Build & Test
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: soroquest_user
+          POSTGRES_PASSWORD: soroquest_password
+          POSTGRES_DB: soroquest
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U soroquest_user -d soroquest"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -17,7 +31,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.22'
+          go-version: '1.24'
           cache: true
 
       - name: Verify dependencies
@@ -34,10 +48,15 @@ jobs:
         continue-on-error: true
 
       - name: Run tests with race detector and coverage
+        env:
+          DATABASE_URL: "postgres://soroquest_user:soroquest_password@localhost:5432/soroquest?sslmode=disable"
         run: go test -race -coverprofile=coverage.out -v ./...
 
       - name: Build Indexer and API binaries
         run: |
           go build -v -o /dev/null ./cmd/api
           go build -v -o /dev/null ./cmd/indexer
+
+      - name: Docker build
+        run: docker build -t soroquest-indexer:ci .
 
