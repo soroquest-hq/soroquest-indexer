@@ -2,12 +2,14 @@ package db
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
-	"os"
+	"sort"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/soroquest-hq/soroquest-indexer/migrations"
 )
 
 // DB wraps a pgx connection pool.
@@ -29,12 +31,10 @@ func Connect(ctx context.Context, databaseURL string) (*DB, error) {
 		return nil, fmt.Errorf("unable to ping database: %w", err)
 	}
 
-	// 3. Run basic up migrations manually using raw SQL
-	// Note: since the roadmap asks for github-migrate which we don't have installed/setup,
-	// we will run them manually from the SQL files.
+	// 3. Run migrations, embedded in the binary.
 	if err := runMigrations(ctx, pool); err != nil {
 		pool.Close()
-		return nil, err
+		return nil, fmt.Errorf("migrations: %w", err)
 	}
 
 	return &DB{pool: pool}, nil
@@ -48,32 +48,74 @@ func (db *DB) Pool() *pgxpool.Pool {
 	return db.pool
 }
 
+const createTrackingTableSQL = `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+	version     TEXT PRIMARY KEY,
+	applied_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+`
+
+// runMigrations applies every embedded *.up.sql migration, in filename
+// order, that schema_migrations doesn't already record as applied. Each
+// migration's SQL and its tracking row are committed together, so a crash
+// mid-migration cannot mark a migration applied without its SQL having run,
+// or vice versa. Migration SQL is itself written to be safe to rerun
+// (CREATE TABLE/INDEX IF NOT EXISTS, etc.), so this is safe to invoke on
+// every startup. It stops and returns an error on the first failure,
+// instead of logging and continuing past it.
 func runMigrations(ctx context.Context, pool *pgxpool.Pool) error {
-	migrationFiles := []string{
-		"migrations/001_create_bounties.up.sql",
-		"migrations/002_create_events.up.sql",
-		"migrations/003_create_cursor.up.sql",
+	if _, err := pool.Exec(ctx, createTrackingTableSQL); err != nil {
+		return fmt.Errorf("create schema_migrations table: %w", err)
 	}
 
-	for _, file := range migrationFiles {
-		sqlBytes, err := os.ReadFile(file)
+	entries, err := migrations.FS.ReadDir(".")
+	if err != nil {
+		return fmt.Errorf("read embedded migrations: %w", err)
+	}
+
+	var versions []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".up.sql") {
+			continue
+		}
+		versions = append(versions, strings.TrimSuffix(e.Name(), ".up.sql"))
+	}
+	sort.Strings(versions)
+
+	for _, version := range versions {
+		var alreadyApplied bool
+		err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = $1)`, version).Scan(&alreadyApplied)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				// If running from tests, the path might be different.
-				log.Printf("Migration file %s not found, skipping for now.", file)
-				continue
-			}
-			return fmt.Errorf("could not read migration %s: %w", file, err)
+			return fmt.Errorf("check migration %s: %w", version, err)
+		}
+		if alreadyApplied {
+			continue
 		}
 
-		_, err = pool.Exec(ctx, string(sqlBytes))
+		sqlBytes, err := migrations.FS.ReadFile(version + ".up.sql")
 		if err != nil {
-			// Some migrations might fail if they already exist, we ignore already exists errors for simplicity
-			// if we aren't using a proper migration tracker.
-			log.Printf("Migration %s executed (may already exist). Err: %v", file, err)
-		} else {
-			log.Printf("Migration %s applied successfully.", file)
+			return fmt.Errorf("read migration %s: %w", version, err)
 		}
+
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			return fmt.Errorf("begin migration %s: %w", version, err)
+		}
+
+		if _, err := tx.Exec(ctx, string(sqlBytes)); err != nil {
+			_ = tx.Rollback(ctx)
+			return fmt.Errorf("apply migration %s: %w", version, err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, version); err != nil {
+			_ = tx.Rollback(ctx)
+			return fmt.Errorf("record migration %s: %w", version, err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("commit migration %s: %w", version, err)
+		}
+
+		log.Printf("migration %s applied", version)
 	}
+
 	return nil
 }

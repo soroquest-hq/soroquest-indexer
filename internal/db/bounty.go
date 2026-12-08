@@ -10,6 +10,11 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// ErrBountyNotFound is returned by GetBounty when no row matches the given
+// id. Any other error from GetBounty is a real failure (e.g. a connectivity
+// problem) and must not be treated as "the bounty doesn't exist".
+var ErrBountyNotFound = errors.New("bounty not found")
+
 // Bounty mirrors the bounties table.
 type Bounty struct {
 	ID            uint64    `json:"id"`
@@ -58,21 +63,42 @@ func (d *DB) UpdateBounty(ctx context.Context, tx pgx.Tx, b Bounty) error {
 	return err
 }
 
-// GetBounty fetches a single bounty by ID.
-func (d *DB) GetBounty(ctx context.Context, id uint64) (Bounty, error) {
-	query := `
-		SELECT id, owner, title, description, amount, token, status, claimant, created_at, claim_deadline, updated_at
-		FROM bounties
-		WHERE id = $1
-	`
+// querier is satisfied by both *pgxpool.Pool and pgx.Tx, so a bounty can be
+// read either outside a transaction (the API) or inside one (ingestion,
+// where it must see the transaction's own uncommitted writes).
+type querier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+const getBountyQuery = `
+	SELECT id, owner, title, description, amount, token, status, claimant, created_at, claim_deadline, updated_at
+	FROM bounties
+	WHERE id = $1
+`
+
+func scanBounty(ctx context.Context, q querier, id uint64) (Bounty, error) {
 	var b Bounty
-	err := d.pool.QueryRow(ctx, query, id).Scan(
+	err := q.QueryRow(ctx, getBountyQuery, id).Scan(
 		&b.ID, &b.Owner, &b.Title, &b.Description, &b.Amount, &b.Token, &b.Status, &b.Claimant, &b.CreatedAt, &b.ClaimDeadline, &b.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return Bounty{}, fmt.Errorf("bounty %d not found", id)
+		return Bounty{}, fmt.Errorf("bounty %d: %w", id, ErrBountyNotFound)
 	}
-	return b, err
+	if err != nil {
+		return Bounty{}, fmt.Errorf("get bounty %d: %w", id, err)
+	}
+	return b, nil
+}
+
+// GetBounty fetches a single bounty by ID.
+func (d *DB) GetBounty(ctx context.Context, id uint64) (Bounty, error) {
+	return scanBounty(ctx, d.pool, id)
+}
+
+// GetBountyTx fetches a single bounty by ID within an existing transaction,
+// so ingestion sees its own uncommitted writes and a consistent snapshot.
+func (d *DB) GetBountyTx(ctx context.Context, tx pgx.Tx, id uint64) (Bounty, error) {
+	return scanBounty(ctx, tx, id)
 }
 
 // ListBounties fetches bounties with optional filters and pagination.
