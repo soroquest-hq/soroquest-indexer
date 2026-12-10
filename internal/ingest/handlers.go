@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/big"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/soroquest-hq/soroquest-indexer/internal/db"
@@ -97,16 +98,23 @@ func ensureBountyExists(ctx context.Context, database *db.DB, tx pgx.Tx, rpc *st
 	}
 
 	b := db.Bounty{
-		ID:            bountyID,
-		Owner:         contractBounty.Owner,
-		Title:         contractBounty.Title,
-		Description:   contractBounty.Description,
-		Amount:        contractBounty.Amount,
-		Token:         contractBounty.Token,
-		Status:        contractBounty.Status,
-		Claimant:      contractBounty.Claimant,
-		CreatedAt:     contractBounty.CreatedAt,
-		ClaimDeadline: contractBounty.ClaimDeadline,
+		ID:                  bountyID,
+		Owner:               contractBounty.Owner,
+		Title:               contractBounty.Title,
+		Description:         contractBounty.Description,
+		Amount:              contractBounty.Amount,
+		Token:               contractBounty.Token,
+		Status:              contractBounty.Status,
+		Claimant:            contractBounty.Claimant,
+		Arbiter:             contractBounty.Arbiter,
+		ReviewWindow:        contractBounty.ReviewWindow,
+		CreatedAt:           contractBounty.CreatedAt,
+		ClaimDeadline:       contractBounty.ClaimDeadline,
+		ReviewEnds:          contractBounty.ReviewEnds,
+		DisputeEnds:         contractBounty.DisputeEnds,
+		RejectionCount:      contractBounty.RejectionCount,
+		SubmissionLink:      contractBounty.SubmissionLink,
+		LastRejectionReason: contractBounty.LastRejectionReason,
 	}
 	if err := database.InsertBounty(ctx, tx, b); err != nil {
 		return false, fmt.Errorf("insert bounty %d: %w", bountyID, err)
@@ -115,37 +123,90 @@ func ensureBountyExists(ctx context.Context, database *db.DB, tx pgx.Tx, rpc *st
 }
 
 // applyEvent updates a bounty that already exists in the database to
-// reflect one new event.
+// reflect one new event. Every case but "posted" loads the bounty's full
+// current row first and mutates only the fields the event actually
+// changes, so UpdateBounty's write never clobbers a mutable column this
+// event doesn't know about with a zero value.
 func applyEvent(ctx context.Context, database *db.DB, tx pgx.Tx, evt stellar.ContractEvent) error {
-	switch evt.Type {
-	case "posted":
+	if evt.Type == "posted" {
 		// The bounty already existed, so a prior event already created it
 		// with the correct contract-sourced state; nothing further to do.
 		return nil
+	}
 
+	existing, err := database.GetBountyTx(ctx, tx, evt.BountyID)
+	if err != nil {
+		return fmt.Errorf("load bounty %d: %w", evt.BountyID, err)
+	}
+	b := existing
+
+	switch evt.Type {
 	case "claimed":
 		claimant, _ := evt.Payload["claimant"].(string)
-		b := db.Bounty{ID: evt.BountyID, Status: "claimed", Claimant: &claimant}
-		return database.UpdateBounty(ctx, tx, b)
+		b.Status = "claimed"
+		b.Claimant = &claimant
+
+	case "submitted":
+		claimant, _ := evt.Payload["claimant"].(string)
+		link, _ := evt.Payload["link"].(string)
+		reviewEnds, _ := evt.Payload["review_ends"].(uint64)
+		b.Status = "submitted"
+		b.Claimant = &claimant
+		b.SubmissionLink = &link
+		b.ReviewEnds = reviewEnds
+
+	case "rejected":
+		// Payload: (reason, new_deadline). new_deadline is the resulting
+		// claim_deadline on the first rejection; on a second rejection it is
+		// the dispute_ends the "disputed" event (which always immediately
+		// follows, in the same transaction) sets instead — so only the
+		// first rejection writes it here as claim_deadline.
+		reason, _ := evt.Payload["reason"].(string)
+		newDeadline, _ := evt.Payload["new_deadline"].(uint64)
+		b.RejectionCount = existing.RejectionCount + 1
+		b.LastRejectionReason = &reason
+		if b.RejectionCount == 1 {
+			b.Status = "claimed"
+			b.ClaimDeadline = newDeadline
+		}
+
+	case "disputed":
+		disputeEnds, _ := evt.Payload["dispute_ends"].(uint64)
+		b.Status = "disputed"
+		b.DisputeEnds = disputeEnds
+
+	case "resolved":
+		// Payload: (claimant_amount, owner_amount). Completed if the
+		// claimant received anything, otherwise cancelled (resolve_dispute
+		// paying the owner, or an even split_unresolved giving the
+		// claimant's share to a claimant who happens to receive 0).
+		claimantAmount, _ := evt.Payload["claimant_amount"].(string)
+		if positiveAmount(claimantAmount) {
+			b.Status = "completed"
+		} else {
+			b.Status = "cancelled"
+		}
 
 	case "completed":
-		return setStatusPreservingClaimant(ctx, database, tx, evt.BountyID, "completed")
+		b.Status = "completed"
+		// Claimant is preserved (not cleared) through completion.
 
 	case "cancelled":
 		// The contract clears the claimant on cancellation.
-		b := db.Bounty{ID: evt.BountyID, Status: "cancelled", Claimant: nil}
-		return database.UpdateBounty(ctx, tx, b)
+		b.Status = "cancelled"
+		b.Claimant = nil
 
 	default:
 		return fmt.Errorf("unknown event type %q", evt.Type)
 	}
+
+	return database.UpdateBounty(ctx, tx, b)
 }
 
-func setStatusPreservingClaimant(ctx context.Context, database *db.DB, tx pgx.Tx, bountyID uint64, status string) error {
-	existing, err := database.GetBountyTx(ctx, tx, bountyID)
-	if err != nil {
-		return fmt.Errorf("load bounty %d: %w", bountyID, err)
-	}
-	b := db.Bounty{ID: bountyID, Status: status, Claimant: existing.Claimant}
-	return database.UpdateBounty(ctx, tx, b)
+// positiveAmount reports whether s, a decimal i128 string from the
+// decoder, represents a value greater than zero. Parsed with math/big
+// since an escrowed amount can exceed 64 bits.
+func positiveAmount(s string) bool {
+	amount, ok := new(big.Int).SetString(s, 10)
+	return ok && amount.Sign() > 0
 }
