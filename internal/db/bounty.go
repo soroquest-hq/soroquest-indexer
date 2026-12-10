@@ -17,17 +17,28 @@ var ErrBountyNotFound = errors.New("bounty not found")
 
 // Bounty mirrors the bounties table.
 type Bounty struct {
-	ID            uint64    `json:"id"`
-	Owner         string    `json:"owner"`
-	Title         string    `json:"title"`
-	Description   string    `json:"description"`
-	Amount        string    `json:"amount"` // raw i128 as decimal string
-	Token         string    `json:"token"`
-	Status        string    `json:"status"` // open|claimed|completed|cancelled
-	Claimant      *string   `json:"claimant"`
-	CreatedAt     uint64    `json:"created_at"` // ledger sequence
-	ClaimDeadline uint64    `json:"claim_deadline"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	ID          uint64  `json:"id"`
+	Owner       string  `json:"owner"`
+	Title       string  `json:"title"`
+	Description string  `json:"description"`
+	Amount      string  `json:"amount"` // raw i128 as decimal string
+	Token       string  `json:"token"`
+	Status      string  `json:"status"` // open|claimed|submitted|disputed|completed|cancelled
+	Claimant    *string `json:"claimant"`
+	// Trusted third party who resolves a dispute. Fixed at creation.
+	Arbiter string `json:"arbiter"`
+	// Ledgers given to the owner (or arbiter, once disputed) to act before
+	// the matching permissionless fallback becomes callable. Fixed at
+	// creation.
+	ReviewWindow        uint64    `json:"review_window"`
+	CreatedAt           uint64    `json:"created_at"` // ledger sequence
+	ClaimDeadline       uint64    `json:"claim_deadline"`
+	ReviewEnds          uint64    `json:"review_ends"`  // 0 until submit_work
+	DisputeEnds         uint64    `json:"dispute_ends"` // 0 until a second rejection
+	RejectionCount      uint32    `json:"rejection_count"`
+	SubmissionLink      *string   `json:"submission_link"`
+	LastRejectionReason *string   `json:"last_rejection_reason"`
+	UpdatedAt           time.Time `json:"updated_at"`
 }
 
 // ListFilter holds query parameters for listing bounties.
@@ -41,25 +52,36 @@ type ListFilter struct {
 func (d *DB) InsertBounty(ctx context.Context, tx pgx.Tx, b Bounty) error {
 	query := `
 		INSERT INTO bounties (
-			id, owner, title, description, amount, token, status, claimant, created_at, claim_deadline
+			id, owner, title, description, amount, token, status, claimant,
+			arbiter, review_window, created_at, claim_deadline, review_ends,
+			dispute_ends, rejection_count, submission_link, last_rejection_reason
 		) VALUES (
-			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17
 		)
 	`
 	_, err := tx.Exec(ctx, query,
-		b.ID, b.Owner, b.Title, b.Description, b.Amount, b.Token, b.Status, b.Claimant, b.CreatedAt, b.ClaimDeadline,
+		b.ID, b.Owner, b.Title, b.Description, b.Amount, b.Token, b.Status, b.Claimant,
+		b.Arbiter, b.ReviewWindow, b.CreatedAt, b.ClaimDeadline, b.ReviewEnds,
+		b.DisputeEnds, b.RejectionCount, b.SubmissionLink, b.LastRejectionReason,
 	)
 	return err
 }
 
-// UpdateBounty updates an existing bounty record.
+// UpdateBounty updates an existing bounty record's mutable fields. Owner,
+// title, description, amount, token, arbiter, review_window and created_at
+// never change after creation and are not touched here.
 func (d *DB) UpdateBounty(ctx context.Context, tx pgx.Tx, b Bounty) error {
 	query := `
-		UPDATE bounties 
-		SET status = $1, claimant = $2, updated_at = NOW()
-		WHERE id = $3
+		UPDATE bounties
+		SET status = $1, claimant = $2, claim_deadline = $3, review_ends = $4,
+			dispute_ends = $5, rejection_count = $6, submission_link = $7,
+			last_rejection_reason = $8, updated_at = NOW()
+		WHERE id = $9
 	`
-	_, err := tx.Exec(ctx, query, b.Status, b.Claimant, b.ID)
+	_, err := tx.Exec(ctx, query,
+		b.Status, b.Claimant, b.ClaimDeadline, b.ReviewEnds, b.DisputeEnds,
+		b.RejectionCount, b.SubmissionLink, b.LastRejectionReason, b.ID,
+	)
 	return err
 }
 
@@ -70,17 +92,26 @@ type querier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-const getBountyQuery = `
-	SELECT id, owner, title, description, amount, token, status, claimant, created_at, claim_deadline, updated_at
-	FROM bounties
-	WHERE id = $1
+const bountyColumns = `
+	id, owner, title, description, amount, token, status, claimant,
+	arbiter, review_window, created_at, claim_deadline, review_ends,
+	dispute_ends, rejection_count, submission_link, last_rejection_reason, updated_at
 `
 
-func scanBounty(ctx context.Context, q querier, id uint64) (Bounty, error) {
+const getBountyQuery = `SELECT ` + bountyColumns + ` FROM bounties WHERE id = $1`
+
+func scanBountyRow(row pgx.Row) (Bounty, error) {
 	var b Bounty
-	err := q.QueryRow(ctx, getBountyQuery, id).Scan(
-		&b.ID, &b.Owner, &b.Title, &b.Description, &b.Amount, &b.Token, &b.Status, &b.Claimant, &b.CreatedAt, &b.ClaimDeadline, &b.UpdatedAt,
+	err := row.Scan(
+		&b.ID, &b.Owner, &b.Title, &b.Description, &b.Amount, &b.Token, &b.Status, &b.Claimant,
+		&b.Arbiter, &b.ReviewWindow, &b.CreatedAt, &b.ClaimDeadline, &b.ReviewEnds,
+		&b.DisputeEnds, &b.RejectionCount, &b.SubmissionLink, &b.LastRejectionReason, &b.UpdatedAt,
 	)
+	return b, err
+}
+
+func scanBounty(ctx context.Context, q querier, id uint64) (Bounty, error) {
+	b, err := scanBountyRow(q.QueryRow(ctx, getBountyQuery, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Bounty{}, fmt.Errorf("bounty %d: %w", id, ErrBountyNotFound)
 	}
@@ -140,7 +171,7 @@ func (d *DB) ListBounties(ctx context.Context, statusFilter *string, ownerFilter
 
 	// 2. Fetch data
 	dataQuery := `
-		SELECT id, owner, title, description, amount, token, status, claimant, created_at, claim_deadline, updated_at
+		SELECT ` + bountyColumns + `
 		FROM bounties
 	` + whereClause + `
 		ORDER BY id DESC
@@ -155,10 +186,8 @@ func (d *DB) ListBounties(ctx context.Context, statusFilter *string, ownerFilter
 	defer rows.Close()
 
 	for rows.Next() {
-		var b Bounty
-		if err := rows.Scan(
-			&b.ID, &b.Owner, &b.Title, &b.Description, &b.Amount, &b.Token, &b.Status, &b.Claimant, &b.CreatedAt, &b.ClaimDeadline, &b.UpdatedAt,
-		); err != nil {
+		b, err := scanBountyRow(rows)
+		if err != nil {
 			return nil, 0, err
 		}
 		bounties = append(bounties, b)
