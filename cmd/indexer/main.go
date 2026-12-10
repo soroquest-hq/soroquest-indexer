@@ -28,6 +28,11 @@ func main() {
 	}
 	defer database.Close()
 
+	contractID := mustEnv("CONTRACT_ID")
+	if err := database.EnsureContractID(ctx, contractID); err != nil {
+		log.Fatalf("db: %v", err)
+	}
+
 	// Stellar RPC client
 	passphrase := os.Getenv("NETWORK_PASSPHRASE")
 	if passphrase == "" {
@@ -36,7 +41,7 @@ func main() {
 
 	stellarClient := stellar.NewClient(
 		mustEnv("STELLAR_RPC_URL"),
-		mustEnv("CONTRACT_ID"),
+		contractID,
 		passphrase,
 	)
 
