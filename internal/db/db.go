@@ -55,16 +55,47 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 );
 `
 
+// migrationLockKey is an arbitrary fixed key for the session-level Postgres
+// advisory lock runMigrations holds while it runs. Two processes (or, as in
+// this project's own test suite, two packages' test binaries) connecting to
+// the same fresh database at once would otherwise race on the same CREATE
+// TABLE/INDEX IF NOT EXISTS statements: IF NOT EXISTS does not make
+// concurrent DDL on the same catalog object safe in Postgres, and the loser
+// fails with a duplicate-key error on a system catalog index rather than
+// cleanly no-op'ing.
+const migrationLockKey = 894125
+
 // runMigrations applies every embedded *.up.sql migration, in filename
-// order, that schema_migrations doesn't already record as applied. Each
-// migration's SQL and its tracking row are committed together, so a crash
-// mid-migration cannot mark a migration applied without its SQL having run,
-// or vice versa. Migration SQL is itself written to be safe to rerun
-// (CREATE TABLE/INDEX IF NOT EXISTS, etc.), so this is safe to invoke on
-// every startup. It stops and returns an error on the first failure,
-// instead of logging and continuing past it.
+// order, that schema_migrations doesn't already record as applied. It
+// holds a Postgres advisory lock for its whole duration, on one connection
+// acquired from pool, so concurrent callers against the same database
+// serialize instead of racing on the same DDL. Each migration's SQL and
+// its tracking row are committed together, so a crash mid-migration cannot
+// mark a migration applied without its SQL having run, or vice versa.
+// Migration SQL is itself written to be safe to rerun (CREATE
+// TABLE/INDEX IF NOT EXISTS, etc.), so this is safe to invoke on every
+// startup. It stops and returns an error on the first failure, instead of
+// logging and continuing past it.
 func runMigrations(ctx context.Context, pool *pgxpool.Pool) error {
-	if _, err := pool.Exec(ctx, createTrackingTableSQL); err != nil {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire connection for migrations: %w", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, migrationLockKey); err != nil {
+		return fmt.Errorf("acquire migration lock: %w", err)
+	}
+	defer func() {
+		// Best-effort: the connection's session ends (releasing the lock
+		// regardless) when conn.Release() returns it to the pool or closes
+		// it, so a failure here is not itself a problem.
+		if _, err := conn.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, migrationLockKey); err != nil {
+			log.Printf("release migration lock: %v", err)
+		}
+	}()
+
+	if _, err := conn.Exec(ctx, createTrackingTableSQL); err != nil {
 		return fmt.Errorf("create schema_migrations table: %w", err)
 	}
 
@@ -84,7 +115,7 @@ func runMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 
 	for _, version := range versions {
 		var alreadyApplied bool
-		err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = $1)`, version).Scan(&alreadyApplied)
+		err := conn.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = $1)`, version).Scan(&alreadyApplied)
 		if err != nil {
 			return fmt.Errorf("check migration %s: %w", version, err)
 		}
@@ -97,7 +128,7 @@ func runMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 			return fmt.Errorf("read migration %s: %w", version, err)
 		}
 
-		tx, err := pool.Begin(ctx)
+		tx, err := conn.Begin(ctx)
 		if err != nil {
 			return fmt.Errorf("begin migration %s: %w", version, err)
 		}
