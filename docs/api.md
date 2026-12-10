@@ -14,7 +14,7 @@ All responses are JSON. Errors use standard HTTP status codes:
 List bounties with optional filtering and pagination.
 
 **Query parameters:**
-- `status` — filter by status: `open`, `claimed`, `completed`, `cancelled`
+- `status` — filter by status: `open`, `claimed`, `submitted`, `disputed`, `completed`, `cancelled`
 - `limit` — number of results (default: 20, max: 100)
 - `offset` — pagination offset (default: 0)
 
@@ -85,8 +85,15 @@ Liveness check. Shows ingestion lag.
   "token": "CBIELTK6...",
   "status": "open",
   "claimant": null,
+  "arbiter": "GYYY...",
+  "review_window": 17280,
   "created_at": 54321000,
   "claim_deadline": 0,
+  "review_ends": 0,
+  "dispute_ends": 0,
+  "rejection_count": 0,
+  "submission_link": null,
+  "last_rejection_reason": null,
   "updated_at": "2026-01-01T00:00:00Z"
 }
 ```

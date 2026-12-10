@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -26,6 +27,10 @@ import (
 // (the fake RPC server below ignores which contract was actually asked
 // about and always serves the one bounty it was configured with).
 const testTokenAddr = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+
+// testArbiterAddr is used as fakeContractBounty's default arbiter when a
+// test doesn't care about its value.
+const testArbiterAddr = "GBSRXSWZ4TQ72PYUH5WYYRL656LCIUWIY4F6U7ZVWWRZPTOO4ZCFILVX"
 
 const testPassphrase = "Test SDF Network ; September 2015"
 
@@ -73,10 +78,18 @@ func contractEvent(id, eventType string, bountyID, ledger uint64, payload map[st
 
 type fakeContractBounty struct {
 	owner, title, description, token string
-	amount                            uint64
-	status                            string // contract variant name, e.g. "Open"
-	claimant                          *string
-	createdAt, claimDeadline          uint64
+	amount                           uint64
+	status                           string // contract variant name, e.g. "Open"
+	claimant                         *string
+	createdAt, claimDeadline         uint64
+	// Phase 4A fields. arbiter defaults to testArbiterAddr when empty; the
+	// rest default to their zero value, which is what a freshly posted
+	// bounty has.
+	arbiter                         string
+	reviewWindow, reviewEnds        uint64
+	disputeEnds                     uint64
+	rejectionCount                  uint32
+	submissionLink, rejectionReason *string
 }
 
 // newFakeContractServer starts an httptest server that answers any
@@ -116,15 +129,36 @@ func mustBountyXDR(t *testing.T, b fakeContractBounty) string {
 		claimantVal = scvAddr(t, *b.claimant)
 	}
 
+	arbiter := b.arbiter
+	if arbiter == "" {
+		arbiter = testArbiterAddr
+	}
+
+	submissionLinkVal := xdr.ScVal{Type: xdr.ScValTypeScvVoid}
+	if b.submissionLink != nil {
+		submissionLinkVal = scvStrVal(*b.submissionLink)
+	}
+	rejectionReasonVal := xdr.ScVal{Type: xdr.ScValTypeScvVoid}
+	if b.rejectionReason != nil {
+		rejectionReasonVal = scvStrVal(*b.rejectionReason)
+	}
+
 	m := xdr.ScMap{
 		entry("amount", scvI128Val(0, b.amount)),
+		entry("arbiter", scvAddr(t, arbiter)),
 		entry("claim_deadline", scvU64Val(b.claimDeadline)),
 		entry("claimant", claimantVal),
 		entry("created_at", scvU64Val(b.createdAt)),
 		entry("description", scvStrVal(b.description)),
+		entry("dispute_ends", scvU64Val(b.disputeEnds)),
 		entry("id", scvU64Val(1)),
+		entry("last_rejection_reason", rejectionReasonVal),
 		entry("owner", scvAddr(t, b.owner)),
+		entry("rejection_count", scvU32Val(b.rejectionCount)),
+		entry("review_ends", scvU64Val(b.reviewEnds)),
+		entry("review_window", scvU64Val(b.reviewWindow)),
 		entry("status", scvVecVal(scvSymVal(b.status))),
+		entry("submission_link", submissionLinkVal),
 		entry("title", scvStrVal(b.title)),
 		entry("token", scvAddr(t, b.token)),
 	}
@@ -149,6 +183,11 @@ func scvSymVal(s string) xdr.ScVal {
 func scvU64Val(v uint64) xdr.ScVal {
 	u := xdr.Uint64(v)
 	return xdr.ScVal{Type: xdr.ScValTypeScvU64, U64: &u}
+}
+
+func scvU32Val(v uint32) xdr.ScVal {
+	u := xdr.Uint32(v)
+	return xdr.ScVal{Type: xdr.ScValTypeScvU32, U32: &u}
 }
 
 func scvStrVal(s string) xdr.ScVal {
@@ -321,6 +360,355 @@ func TestProcessEvent_Cancelled_ClearsClaimant(t *testing.T) {
 	}
 }
 
+// --- Phase 4A: submission review and dispute lifecycle paths ---
+
+func TestProcessEvent_Approved(t *testing.T) {
+	database := setupTestDB(t)
+	ctx := context.Background()
+
+	owner, _ := keypair.Random()
+	claimant, _ := keypair.Random()
+
+	server := newFakeContractServer(t, fakeContractBounty{
+		owner: owner.Address(), title: "T", description: "D",
+		token: testTokenAddr, amount: 1_000, status: "Open", reviewWindow: 100,
+	})
+	defer server.Close()
+	rpc := stellar.NewClient(server.URL, testTokenAddr, testPassphrase)
+
+	process := func(evt stellar.ContractEvent) {
+		if err := processEvent(ctx, database, rpc, evt); err != nil {
+			t.Fatalf("processEvent %s: %v", evt.ID, err)
+		}
+	}
+	process(contractEvent("evt-1", "posted", 10, 100, nil))
+	process(contractEvent("evt-2", "claimed", 10, 101, map[string]any{"claimant": claimant.Address()}))
+	process(contractEvent("evt-3", "submitted", 10, 102, map[string]any{
+		"claimant": claimant.Address(), "link": "https://example.com/pr/1", "review_ends": uint64(202),
+	}))
+	// Owner approves well before review_ends: approve_completion emits
+	// "completed" just like release_after_review does.
+	process(contractEvent("evt-4", "completed", 10, 103, nil))
+
+	b, err := database.GetBounty(ctx, 10)
+	if err != nil {
+		t.Fatalf("GetBounty: %v", err)
+	}
+	if b.Status != "completed" {
+		t.Errorf("status = %q, want completed", b.Status)
+	}
+	if b.Claimant == nil || *b.Claimant != claimant.Address() {
+		t.Errorf("claimant = %v, want %s (preserved through completion)", b.Claimant, claimant.Address())
+	}
+	if b.SubmissionLink == nil || *b.SubmissionLink != "https://example.com/pr/1" {
+		t.Errorf("submission_link = %v, want the submitted link", b.SubmissionLink)
+	}
+}
+
+func TestProcessEvent_ReleasedAfterReview(t *testing.T) {
+	database := setupTestDB(t)
+	ctx := context.Background()
+
+	owner, _ := keypair.Random()
+	claimant, _ := keypair.Random()
+
+	server := newFakeContractServer(t, fakeContractBounty{
+		owner: owner.Address(), title: "T", description: "D",
+		token: testTokenAddr, amount: 1_000, status: "Open", reviewWindow: 100,
+	})
+	defer server.Close()
+	rpc := stellar.NewClient(server.URL, testTokenAddr, testPassphrase)
+
+	process := func(evt stellar.ContractEvent) {
+		if err := processEvent(ctx, database, rpc, evt); err != nil {
+			t.Fatalf("processEvent %s: %v", evt.ID, err)
+		}
+	}
+	process(contractEvent("evt-1", "posted", 11, 100, nil))
+	process(contractEvent("evt-2", "claimed", 11, 101, map[string]any{"claimant": claimant.Address()}))
+	process(contractEvent("evt-3", "submitted", 11, 102, map[string]any{
+		"claimant": claimant.Address(), "link": "https://example.com/pr/2", "review_ends": uint64(202),
+	}))
+	// Nobody acted before review_ends: release_after_review (permissionless)
+	// emits the same "completed" event approve_completion does.
+	process(contractEvent("evt-4", "completed", 11, 300, nil))
+
+	b, err := database.GetBounty(ctx, 11)
+	if err != nil {
+		t.Fatalf("GetBounty: %v", err)
+	}
+	if b.Status != "completed" {
+		t.Errorf("status = %q, want completed", b.Status)
+	}
+	if b.ReviewEnds != 202 {
+		t.Errorf("review_ends = %d, want 202 (preserved through completion)", b.ReviewEnds)
+	}
+}
+
+func TestProcessEvent_RejectedOnceThenApproved(t *testing.T) {
+	database := setupTestDB(t)
+	ctx := context.Background()
+
+	owner, _ := keypair.Random()
+	claimant, _ := keypair.Random()
+
+	server := newFakeContractServer(t, fakeContractBounty{
+		owner: owner.Address(), title: "T", description: "D",
+		token: testTokenAddr, amount: 1_000, status: "Open", reviewWindow: 100,
+	})
+	defer server.Close()
+	rpc := stellar.NewClient(server.URL, testTokenAddr, testPassphrase)
+
+	process := func(evt stellar.ContractEvent) {
+		if err := processEvent(ctx, database, rpc, evt); err != nil {
+			t.Fatalf("processEvent %s: %v", evt.ID, err)
+		}
+	}
+	process(contractEvent("evt-1", "posted", 12, 100, nil))
+	process(contractEvent("evt-2", "claimed", 12, 101, map[string]any{"claimant": claimant.Address()}))
+	process(contractEvent("evt-3", "submitted", 12, 102, map[string]any{
+		"claimant": claimant.Address(), "link": "https://example.com/v1", "review_ends": uint64(202),
+	}))
+	process(contractEvent("evt-4", "rejected", 12, 150, map[string]any{
+		"reason": "needs more work", "new_deadline": uint64(500),
+	}))
+	process(contractEvent("evt-5", "submitted", 12, 160, map[string]any{
+		"claimant": claimant.Address(), "link": "https://example.com/v2", "review_ends": uint64(260),
+	}))
+	process(contractEvent("evt-6", "completed", 12, 200, nil))
+
+	b, err := database.GetBounty(ctx, 12)
+	if err != nil {
+		t.Fatalf("GetBounty: %v", err)
+	}
+	if b.Status != "completed" {
+		t.Errorf("status = %q, want completed", b.Status)
+	}
+	if b.RejectionCount != 1 {
+		t.Errorf("rejection_count = %d, want 1", b.RejectionCount)
+	}
+	if b.LastRejectionReason == nil || *b.LastRejectionReason != "needs more work" {
+		t.Errorf("last_rejection_reason = %v, want \"needs more work\"", b.LastRejectionReason)
+	}
+	if b.ClaimDeadline != 500 {
+		t.Errorf("claim_deadline = %d, want 500 (set by the first rejection)", b.ClaimDeadline)
+	}
+	if b.SubmissionLink == nil || *b.SubmissionLink != "https://example.com/v2" {
+		t.Errorf("submission_link = %v, want the resubmitted link", b.SubmissionLink)
+	}
+}
+
+// driveToDisputed replays the event sequence for a bounty rejected twice:
+// posted, claimed, submitted, rejected (1st), submitted (2nd), rejected
+// (2nd), disputed. Returns the bounty id.
+func driveToDisputed(t *testing.T, ctx context.Context, database *db.DB, rpc *stellar.Client, bountyID uint64, claimant string) {
+	t.Helper()
+	process := func(evt stellar.ContractEvent) {
+		if err := processEvent(ctx, database, rpc, evt); err != nil {
+			t.Fatalf("processEvent %s: %v", evt.ID, err)
+		}
+	}
+	process(contractEvent("evt-1", "posted", bountyID, 100, nil))
+	process(contractEvent("evt-2", "claimed", bountyID, 101, map[string]any{"claimant": claimant}))
+	process(contractEvent("evt-3", "submitted", bountyID, 102, map[string]any{
+		"claimant": claimant, "link": "https://example.com/v1", "review_ends": uint64(202),
+	}))
+	process(contractEvent("evt-4", "rejected", bountyID, 150, map[string]any{
+		"reason": "not good enough", "new_deadline": uint64(500),
+	}))
+	process(contractEvent("evt-5", "submitted", bountyID, 160, map[string]any{
+		"claimant": claimant, "link": "https://example.com/v2", "review_ends": uint64(260),
+	}))
+	process(contractEvent("evt-6", "rejected", bountyID, 270, map[string]any{
+		"reason": "still not good", "new_deadline": uint64(360), // this is the dispute end, not a claim deadline
+	}))
+	process(contractEvent("evt-7", "disputed", bountyID, 270, map[string]any{
+		"dispute_ends": uint64(360),
+	}))
+}
+
+func TestProcessEvent_DisputedThenResolved_PayClaimant(t *testing.T) {
+	database := setupTestDB(t)
+	ctx := context.Background()
+
+	owner, _ := keypair.Random()
+	claimant, _ := keypair.Random()
+
+	server := newFakeContractServer(t, fakeContractBounty{
+		owner: owner.Address(), title: "T", description: "D",
+		token: testTokenAddr, amount: 1_000, status: "Open", reviewWindow: 100,
+	})
+	defer server.Close()
+	rpc := stellar.NewClient(server.URL, testTokenAddr, testPassphrase)
+
+	driveToDisputed(t, ctx, database, rpc, 13, claimant.Address())
+
+	disputed, err := database.GetBounty(ctx, 13)
+	if err != nil {
+		t.Fatalf("GetBounty after dispute: %v", err)
+	}
+	if disputed.Status != "disputed" || disputed.DisputeEnds != 360 || disputed.RejectionCount != 2 {
+		t.Fatalf("unexpected bounty after dispute: %+v", disputed)
+	}
+
+	// Arbiter resolves in the claimant's favor.
+	if err := processEvent(ctx, database, rpc, contractEvent("evt-8", "resolved", 13, 300, map[string]any{
+		"claimant_amount": "1000", "owner_amount": "0",
+	})); err != nil {
+		t.Fatalf("processEvent resolved: %v", err)
+	}
+
+	b, err := database.GetBounty(ctx, 13)
+	if err != nil {
+		t.Fatalf("GetBounty: %v", err)
+	}
+	if b.Status != "completed" {
+		t.Errorf("status = %q, want completed", b.Status)
+	}
+	if b.Claimant == nil || *b.Claimant != claimant.Address() {
+		t.Errorf("claimant = %v, want %s (kept through dispute resolution)", b.Claimant, claimant.Address())
+	}
+}
+
+func TestProcessEvent_DisputedThenResolved_PayOwner(t *testing.T) {
+	database := setupTestDB(t)
+	ctx := context.Background()
+
+	owner, _ := keypair.Random()
+	claimant, _ := keypair.Random()
+
+	server := newFakeContractServer(t, fakeContractBounty{
+		owner: owner.Address(), title: "T", description: "D",
+		token: testTokenAddr, amount: 1_000, status: "Open", reviewWindow: 100,
+	})
+	defer server.Close()
+	rpc := stellar.NewClient(server.URL, testTokenAddr, testPassphrase)
+
+	driveToDisputed(t, ctx, database, rpc, 14, claimant.Address())
+
+	// Arbiter resolves in the owner's favor.
+	if err := processEvent(ctx, database, rpc, contractEvent("evt-8", "resolved", 14, 300, map[string]any{
+		"claimant_amount": "0", "owner_amount": "1000",
+	})); err != nil {
+		t.Fatalf("processEvent resolved: %v", err)
+	}
+
+	b, err := database.GetBounty(ctx, 14)
+	if err != nil {
+		t.Fatalf("GetBounty: %v", err)
+	}
+	if b.Status != "cancelled" {
+		t.Errorf("status = %q, want cancelled", b.Status)
+	}
+	if b.Claimant == nil || *b.Claimant != claimant.Address() {
+		t.Errorf("claimant = %v, want %s (the \"resolved\" event, unlike \"cancelled\", must keep the claimant)", b.Claimant, claimant.Address())
+	}
+}
+
+func TestProcessEvent_DisputedThenSplit(t *testing.T) {
+	database := setupTestDB(t)
+	ctx := context.Background()
+
+	owner, _ := keypair.Random()
+	claimant, _ := keypair.Random()
+
+	server := newFakeContractServer(t, fakeContractBounty{
+		owner: owner.Address(), title: "T", description: "D",
+		token: testTokenAddr, amount: 1_000, status: "Open", reviewWindow: 100,
+	})
+	defer server.Close()
+	rpc := stellar.NewClient(server.URL, testTokenAddr, testPassphrase)
+
+	driveToDisputed(t, ctx, database, rpc, 15, claimant.Address())
+
+	// Nobody resolved before dispute_ends: split_unresolved divides the
+	// amount, with the odd unit to the claimant.
+	if err := processEvent(ctx, database, rpc, contractEvent("evt-8", "resolved", 15, 400, map[string]any{
+		"claimant_amount": "500", "owner_amount": "500",
+	})); err != nil {
+		t.Fatalf("processEvent resolved: %v", err)
+	}
+
+	b, err := database.GetBounty(ctx, 15)
+	if err != nil {
+		t.Fatalf("GetBounty: %v", err)
+	}
+	if b.Status != "completed" {
+		t.Errorf("status = %q, want completed (the claimant received a nonzero share)", b.Status)
+	}
+	if b.Claimant == nil || *b.Claimant != claimant.Address() {
+		t.Errorf("claimant = %v, want %s", b.Claimant, claimant.Address())
+	}
+}
+
+func TestProcessEvent_NewEventSequence_ReprocessingChangesNothing(t *testing.T) {
+	database := setupTestDB(t)
+	ctx := context.Background()
+
+	owner, _ := keypair.Random()
+	claimant, _ := keypair.Random()
+
+	server := newFakeContractServer(t, fakeContractBounty{
+		owner: owner.Address(), title: "T", description: "D",
+		token: testTokenAddr, amount: 1_000, status: "Open", reviewWindow: 100,
+	})
+	defer server.Close()
+	rpc := stellar.NewClient(server.URL, testTokenAddr, testPassphrase)
+
+	batch := []stellar.ContractEvent{
+		contractEvent("evt-1", "posted", 16, 100, nil),
+		contractEvent("evt-2", "claimed", 16, 101, map[string]any{"claimant": claimant.Address()}),
+		contractEvent("evt-3", "submitted", 16, 102, map[string]any{
+			"claimant": claimant.Address(), "link": "https://example.com/v1", "review_ends": uint64(202),
+		}),
+		contractEvent("evt-4", "rejected", 16, 150, map[string]any{
+			"reason": "not good enough", "new_deadline": uint64(500),
+		}),
+		contractEvent("evt-5", "submitted", 16, 160, map[string]any{
+			"claimant": claimant.Address(), "link": "https://example.com/v2", "review_ends": uint64(260),
+		}),
+		contractEvent("evt-6", "rejected", 16, 270, map[string]any{
+			"reason": "still not good", "new_deadline": uint64(360),
+		}),
+		contractEvent("evt-7", "disputed", 16, 270, map[string]any{"dispute_ends": uint64(360)}),
+		contractEvent("evt-8", "resolved", 16, 400, map[string]any{"claimant_amount": "1000", "owner_amount": "0"}),
+	}
+
+	processBatch := func() {
+		for _, evt := range batch {
+			if err := processEvent(ctx, database, rpc, evt); err != nil {
+				t.Fatalf("processEvent %s: %v", evt.ID, err)
+			}
+		}
+	}
+	processBatch()
+	first, err := database.GetBounty(ctx, 16)
+	if err != nil {
+		t.Fatalf("GetBounty after first pass: %v", err)
+	}
+
+	processBatch() // reprocessing the same batch must change nothing
+
+	second, err := database.GetBounty(ctx, 16)
+	if err != nil {
+		t.Fatalf("GetBounty after second pass: %v", err)
+	}
+	if !reflect.DeepEqual(first, second) {
+		t.Errorf("reprocessing the batch changed the bounty row:\nfirst:  %+v\nsecond: %+v", first, second)
+	}
+	if second.RejectionCount != 2 {
+		t.Errorf("rejection_count = %d, want 2 (must not double-count on reprocessing)", second.RejectionCount)
+	}
+
+	events, err := database.ListEventsByBounty(ctx, 16)
+	if err != nil {
+		t.Fatalf("ListEventsByBounty: %v", err)
+	}
+	if len(events) != len(batch) {
+		t.Fatalf("got %d events after processing the same batch twice, want %d (no duplicates)", len(events), len(batch))
+	}
+}
+
 func TestProcessEvent_SameBatchTwice_Idempotent(t *testing.T) {
 	database := setupTestDB(t)
 	ctx := context.Background()
@@ -408,6 +796,8 @@ func fakeRawPostedEvent(t *testing.T, bountyID, ledger uint64, id, owner, token 
 		scvI128Val(0, 5_000_000),
 		scvAddr(t, token),
 		scvU64Val(999999),
+		scvAddr(t, testArbiterAddr),
+		scvU64Val(100),
 	))
 	return map[string]any{
 		"type":   "contract",

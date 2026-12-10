@@ -15,6 +15,7 @@ import (
 const testOwner = "GASYJUP4DZTUSRRHWLJ2MU4AUDNLQZECX7C5J5HBW6UVDXLXKWWEHCJP"
 const testClaimant = "GC33W7BKB4BFYB6CBIZB3DIKAXGCPIK2IFN27C3DTD53Z22OLTYIDDEW"
 const testToken = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+const testArbiter = "GBSRXSWZ4TQ72PYUH5WYYRL656LCIUWIY4F6U7ZVWWRZPTOO4ZCFILVX"
 
 func mustB64(t *testing.T, v xdr.ScVal) string {
 	t.Helper()
@@ -33,6 +34,11 @@ func scvSymbol(s string) xdr.ScVal {
 func scvU64(v uint64) xdr.ScVal {
 	u := xdr.Uint64(v)
 	return xdr.ScVal{Type: xdr.ScValTypeScvU64, U64: &u}
+}
+
+func scvU32(v uint32) xdr.ScVal {
+	u := xdr.Uint32(v)
+	return xdr.ScVal{Type: xdr.ScValTypeScvU32, U32: &u}
 }
 
 func scvI128(hi int64, lo uint64) xdr.ScVal {
@@ -117,7 +123,7 @@ func TestDecodeEvent_UnknownEventType(t *testing.T) {
 	}
 }
 
-// --- real XDR round-trip tests for all four event types ---
+// --- real XDR round-trip tests for all eight event types ---
 
 func TestDecodeEvent_Posted(t *testing.T) {
 	topic0 := mustB64(t, scvSymbol("posted"))
@@ -131,6 +137,8 @@ func TestDecodeEvent_Posted(t *testing.T) {
 		scvI128(hi, lo),
 		scvAddress(t, testToken),
 		scvU64(999999), // non-zero deadline
+		scvAddress(t, testArbiter),
+		scvU64(100), // review_window
 	))
 
 	evt, err := DecodeEvent([]string{topic0, topic1}, value, 555, "deadbeef", "evt-posted-1")
@@ -160,6 +168,102 @@ func TestDecodeEvent_Posted(t *testing.T) {
 	}
 	if evt.Payload["amount"] != wantAmount.String() {
 		t.Errorf("amount = %v, want %s (full i128, not truncated to the low 64 bits)", evt.Payload["amount"], wantAmount.String())
+	}
+	if evt.Payload["arbiter"] != testArbiter {
+		t.Errorf("arbiter = %v, want %s", evt.Payload["arbiter"], testArbiter)
+	}
+	if evt.Payload["review_window"] != uint64(100) {
+		t.Errorf("review_window = %v, want 100", evt.Payload["review_window"])
+	}
+}
+
+func TestDecodeEvent_Submitted(t *testing.T) {
+	topic0 := mustB64(t, scvSymbol("submitted"))
+	topic1 := mustB64(t, scvU64(7))
+	value := mustB64(t, scvVec(
+		scvAddress(t, testClaimant),
+		mustStrScVal("https://example.com/pr/1"),
+		scvU64(1100),
+	))
+
+	evt, err := DecodeEvent([]string{topic0, topic1}, value, 100, "cafe", "evt-submitted-1")
+	if err != nil {
+		t.Fatalf("DecodeEvent: %v", err)
+	}
+	if evt.Type != "submitted" || evt.BountyID != 7 {
+		t.Fatalf("unexpected event: %+v", evt)
+	}
+	if evt.Payload["claimant"] != testClaimant {
+		t.Errorf("claimant = %v, want %s", evt.Payload["claimant"], testClaimant)
+	}
+	if evt.Payload["link"] != "https://example.com/pr/1" {
+		t.Errorf("link = %v, want https://example.com/pr/1", evt.Payload["link"])
+	}
+	if evt.Payload["review_ends"] != uint64(1100) {
+		t.Errorf("review_ends = %v, want 1100", evt.Payload["review_ends"])
+	}
+}
+
+func TestDecodeEvent_Rejected(t *testing.T) {
+	topic0 := mustB64(t, scvSymbol("rejected"))
+	topic1 := mustB64(t, scvU64(7))
+	value := mustB64(t, scvVec(
+		mustStrScVal("not good enough"),
+		scvU64(1200),
+	))
+
+	evt, err := DecodeEvent([]string{topic0, topic1}, value, 100, "cafe", "evt-rejected-1")
+	if err != nil {
+		t.Fatalf("DecodeEvent: %v", err)
+	}
+	if evt.Type != "rejected" || evt.BountyID != 7 {
+		t.Fatalf("unexpected event: %+v", evt)
+	}
+	if evt.Payload["reason"] != "not good enough" {
+		t.Errorf("reason = %v, want \"not good enough\"", evt.Payload["reason"])
+	}
+	if evt.Payload["new_deadline"] != uint64(1200) {
+		t.Errorf("new_deadline = %v, want 1200", evt.Payload["new_deadline"])
+	}
+}
+
+func TestDecodeEvent_Disputed(t *testing.T) {
+	topic0 := mustB64(t, scvSymbol("disputed"))
+	topic1 := mustB64(t, scvU64(7))
+	value := mustB64(t, scvU64(1300)) // dispute_ends, not wrapped in a vec
+
+	evt, err := DecodeEvent([]string{topic0, topic1}, value, 100, "cafe", "evt-disputed-1")
+	if err != nil {
+		t.Fatalf("DecodeEvent: %v", err)
+	}
+	if evt.Type != "disputed" || evt.BountyID != 7 {
+		t.Fatalf("unexpected event: %+v", evt)
+	}
+	if evt.Payload["dispute_ends"] != uint64(1300) {
+		t.Errorf("dispute_ends = %v, want 1300", evt.Payload["dispute_ends"])
+	}
+}
+
+func TestDecodeEvent_Resolved(t *testing.T) {
+	topic0 := mustB64(t, scvSymbol("resolved"))
+	topic1 := mustB64(t, scvU64(7))
+	value := mustB64(t, scvVec(
+		scvI128(0, 60_000_000),
+		scvI128(0, 40_000_000),
+	))
+
+	evt, err := DecodeEvent([]string{topic0, topic1}, value, 100, "cafe", "evt-resolved-1")
+	if err != nil {
+		t.Fatalf("DecodeEvent: %v", err)
+	}
+	if evt.Type != "resolved" || evt.BountyID != 7 {
+		t.Fatalf("unexpected event: %+v", evt)
+	}
+	if evt.Payload["claimant_amount"] != "60000000" {
+		t.Errorf("claimant_amount = %v, want 60000000", evt.Payload["claimant_amount"])
+	}
+	if evt.Payload["owner_amount"] != "40000000" {
+		t.Errorf("owner_amount = %v, want 40000000", evt.Payload["owner_amount"])
 	}
 }
 

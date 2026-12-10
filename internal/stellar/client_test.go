@@ -217,6 +217,50 @@ func TestClient_GetEvents_DecodeErrorPropagates(t *testing.T) {
 	}
 }
 
+// TestClient_GetEvents_UnknownEventTypeSkipped verifies that an event whose
+// type this build doesn't recognize (e.g. one a newer contract version
+// added) is logged and skipped rather than aborting the whole page —
+// unlike a malformed *known* event, which TestClient_GetEvents_DecodeErrorPropagates
+// confirms still propagates as a hard error.
+func TestClient_GetEvents_UnknownEventTypeSkipped(t *testing.T) {
+	mysteryTopic0 := mustB64(t, scvSymbol("mystery"))
+	mysteryTopic1 := mustB64(t, scvU64(99))
+	mysteryValue := mustB64(t, scvAddress(t, testOwner))
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeRPCResult(t, w, map[string]any{
+			"events": []map[string]any{
+				{
+					"type": "contract", "ledger": 100, "txHash": "deadbeef", "id": "evt-mystery",
+					"topic": []string{mysteryTopic0, mysteryTopic1}, "value": mysteryValue,
+				},
+				fakeRawEvent(t, 1, 101, "evt-claimed"),
+			},
+			"cursor":       windowEndCursor(149),
+			"latestLedger": 150,
+			"oldestLedger": 1,
+		})
+	}))
+	defer server.Close()
+
+	c := NewClient(server.URL, "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC", "Test SDF Network ; September 2015")
+	page, err := c.GetEvents(t.Context(), 50, "")
+	if err != nil {
+		t.Fatalf("GetEvents: %v (an unknown event type must not abort the page)", err)
+	}
+	if len(page.Events) != 1 {
+		t.Fatalf("got %d events, want 1 (the unknown-type event skipped, the known one kept)", len(page.Events))
+	}
+	if page.Events[0].ID != "evt-claimed" {
+		t.Errorf("unexpected surviving event: %+v", page.Events[0])
+	}
+	// The page must still report a usable scan position, so ingestion
+	// keeps moving instead of being stuck retrying the same window forever.
+	if page.ScannedThroughLedger != 149 {
+		t.Errorf("ScannedThroughLedger = %d, want 149", page.ScannedThroughLedger)
+	}
+}
+
 func TestClient_GetEvents_RPCError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		resp := map[string]any{"jsonrpc": "2.0", "id": 1, "error": map[string]any{"message": "start ledger before oldest ledger"}}
@@ -311,15 +355,24 @@ func mustBountyMapXDR(t *testing.T) string {
 	}
 
 	noClaimant := xdr.ScVal{Type: xdr.ScValTypeScvVoid}
+	noLink := xdr.ScVal{Type: xdr.ScValTypeScvVoid}
+	noReason := xdr.ScVal{Type: xdr.ScValTypeScvVoid}
 	m := xdr.ScMap{
 		entry("amount", scvI128(0, 10_000_000)),
+		entry("arbiter", scvAddress(t, testArbiter)),
 		entry("claim_deadline", scvU64(0)),
 		entry("claimant", noClaimant),
 		entry("created_at", scvU64(100)),
 		entry("description", mustStrScVal("A test description")),
+		entry("dispute_ends", scvU64(0)),
 		entry("id", scvU64(1)),
+		entry("last_rejection_reason", noReason),
 		entry("owner", scvAddress(t, testOwner)),
+		entry("rejection_count", scvU32(0)),
+		entry("review_ends", scvU64(0)),
+		entry("review_window", scvU64(100)),
 		entry("status", scvVec(scvSymbol("Open"))),
+		entry("submission_link", noLink),
 		entry("title", mustStrScVal("Test bounty")),
 		entry("token", scvAddress(t, testToken)),
 	}

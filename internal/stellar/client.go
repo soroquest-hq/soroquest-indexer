@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,7 +23,7 @@ import (
 // ContractEvent represents a decoded Soroban contract event.
 type ContractEvent struct {
 	ID       string // RPC event id, e.g. "0016010972359577600-0000000008" — stable and unique per event
-	Type     string // posted|claimed|completed|cancelled
+	Type     string // posted|claimed|submitted|rejected|disputed|resolved|completed|cancelled
 	BountyID uint64
 	Ledger   uint64
 	TxHash   string
@@ -68,22 +70,29 @@ type EventsPage struct {
 // Health is the result of a getHealth call.
 type Health struct {
 	Status                string
-	LatestLedger           uint64
-	OldestLedger           uint64
-	LedgerRetentionWindow  uint64
+	LatestLedger          uint64
+	OldestLedger          uint64
+	LedgerRetentionWindow uint64
 }
 
 // ContractBounty is the decoded result of the contract's get_bounty read.
 type ContractBounty struct {
-	Owner         string
-	Title         string
-	Description   string
-	Amount        string // decimal string, full i128 range
-	Token         string
-	Status        string // open|claimed|completed|cancelled
-	Claimant      *string
-	CreatedAt     uint64
-	ClaimDeadline uint64
+	Owner               string
+	Title               string
+	Description         string
+	Amount              string // decimal string, full i128 range
+	Token               string
+	Status              string // open|claimed|submitted|disputed|completed|cancelled
+	Claimant            *string
+	Arbiter             string
+	ReviewWindow        uint64
+	CreatedAt           uint64
+	ClaimDeadline       uint64
+	ReviewEnds          uint64
+	DisputeEnds         uint64
+	RejectionCount      uint32
+	SubmissionLink      *string
+	LastRejectionReason *string
 }
 
 // Client wraps the Stellar RPC connection.
@@ -238,6 +247,14 @@ func (c *Client) GetEvents(ctx context.Context, fromLedger uint64, cursor string
 		}
 		evt, err := DecodeEvent(raw.Topic, raw.Value, raw.Ledger, raw.TxHash, raw.ID)
 		if err != nil {
+			if errors.Is(err, ErrUnknownEventType) {
+				// A newer contract version may emit event types this build
+				// predates. Skipping it (rather than aborting the whole
+				// page) keeps ingestion moving; a malformed *known* event
+				// below still falls through as a hard error.
+				log.Printf("WARNING: %v — skipping this event and continuing ingestion", err)
+				continue
+			}
 			return EventsPage{}, fmt.Errorf("decode event %s: %w", raw.ID, err)
 		}
 		events = append(events, evt)
@@ -260,7 +277,7 @@ func (c *Client) GetEvents(ctx context.Context, fromLedger uint64, cursor string
 
 	return EventsPage{
 		Events:               events,
-		Cursor:                page.Cursor,
+		Cursor:               page.Cursor,
 		ScannedThroughLedger: scannedThrough,
 		Full:                 full,
 		LatestLedger:         page.LatestLedger,
