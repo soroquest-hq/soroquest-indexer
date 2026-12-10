@@ -34,7 +34,7 @@ func processEvent(ctx context.Context, database *db.DB, rpc *stellar.Client, evt
 	// indexer has seen for this bounty, fetch its full current state
 	// (including title/description, which events don't carry) directly from
 	// the contract, rather than writing a placeholder.
-	created, err := ensureBountyExists(ctx, database, tx, rpc, evt.BountyID)
+	created, err := ensureBountyExists(ctx, database, tx, rpc, evt)
 	if err != nil {
 		return fmt.Errorf("ensure bounty %d exists: %w", evt.BountyID, err)
 	}
@@ -74,10 +74,24 @@ func processEvent(ctx context.Context, database *db.DB, rpc *stellar.Client, evt
 	return tx.Commit(ctx)
 }
 
-// ensureBountyExists makes sure a row for bountyID exists, creating it from
-// the contract's authoritative current state if this is the first time the
-// indexer has seen it. It reports created=true when it had to do so.
-func ensureBountyExists(ctx context.Context, database *db.DB, tx pgx.Tx, rpc *stellar.Client, bountyID uint64) (created bool, err error) {
+// ensureBountyExists makes sure a row for the triggering event's bounty
+// exists, creating it if this is the first time the indexer has seen it. It
+// reports created=true when it had to do so.
+//
+// The contract guarantees "posted" is always a bounty's first-ever event, so
+// the new row's mutable fields (status, claimant, deadlines, rejection
+// count, submission link) are seeded from that event's own payload — its
+// state at the moment it was posted — rather than from the contract's
+// current state. Seeding from "now" would be wrong when catching up a
+// backlog: if several of this bounty's later events (e.g. two rejections)
+// already happened on-chain before the indexer got to them, the contract's
+// current state already reflects them, and applyEvent would then double
+// count their increments when it replays those same events on top. Only
+// fields the contract never updates after posting (owner/title/description/
+// amount/token/arbiter/review_window/created_at) come from the contract
+// read, since "posted" doesn't carry title/description at all.
+func ensureBountyExists(ctx context.Context, database *db.DB, tx pgx.Tx, rpc *stellar.Client, evt stellar.ContractEvent) (created bool, err error) {
+	bountyID := evt.BountyID
 	_, err = database.GetBountyTx(ctx, tx, bountyID)
 	if err == nil {
 		return false, nil
@@ -98,24 +112,36 @@ func ensureBountyExists(ctx context.Context, database *db.DB, tx pgx.Tx, rpc *st
 	}
 
 	b := db.Bounty{
-		ID:                  bountyID,
-		Owner:               contractBounty.Owner,
-		Title:               contractBounty.Title,
-		Description:         contractBounty.Description,
-		Amount:              contractBounty.Amount,
-		Token:               contractBounty.Token,
-		Status:              contractBounty.Status,
-		Claimant:            contractBounty.Claimant,
-		Arbiter:             contractBounty.Arbiter,
-		ReviewWindow:        contractBounty.ReviewWindow,
-		CreatedAt:           contractBounty.CreatedAt,
-		ClaimDeadline:       contractBounty.ClaimDeadline,
-		ReviewEnds:          contractBounty.ReviewEnds,
-		DisputeEnds:         contractBounty.DisputeEnds,
-		RejectionCount:      contractBounty.RejectionCount,
-		SubmissionLink:      contractBounty.SubmissionLink,
-		LastRejectionReason: contractBounty.LastRejectionReason,
+		ID:           bountyID,
+		Owner:        contractBounty.Owner,
+		Title:        contractBounty.Title,
+		Description:  contractBounty.Description,
+		Amount:       contractBounty.Amount,
+		Token:        contractBounty.Token,
+		Arbiter:      contractBounty.Arbiter,
+		ReviewWindow: contractBounty.ReviewWindow,
+		CreatedAt:    contractBounty.CreatedAt,
 	}
+
+	if evt.Type == "posted" {
+		claimDeadline, _ := evt.Payload["claim_deadline"].(uint64)
+		b.Status = "open"
+		b.ClaimDeadline = claimDeadline
+	} else {
+		// Should not happen on a real contract, since "posted" is always
+		// first. Fall back to the contract's current snapshot rather than
+		// refusing to record the bounty at all.
+		log.Printf("WARNING: bounty %d first seen via %q event, not \"posted\" — seeding from current contract state", bountyID, evt.Type)
+		b.Status = contractBounty.Status
+		b.Claimant = contractBounty.Claimant
+		b.ClaimDeadline = contractBounty.ClaimDeadline
+		b.ReviewEnds = contractBounty.ReviewEnds
+		b.DisputeEnds = contractBounty.DisputeEnds
+		b.RejectionCount = contractBounty.RejectionCount
+		b.SubmissionLink = contractBounty.SubmissionLink
+		b.LastRejectionReason = contractBounty.LastRejectionReason
+	}
+
 	if err := database.InsertBounty(ctx, tx, b); err != nil {
 		return false, fmt.Errorf("insert bounty %d: %w", bountyID, err)
 	}
