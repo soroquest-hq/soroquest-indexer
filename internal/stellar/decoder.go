@@ -2,12 +2,22 @@ package stellar
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
 
 	"github.com/stellar/go/xdr"
 )
+
+// ErrUnknownEventType is wrapped by the error DecodeEvent returns when
+// topic 0 names an event type this build doesn't recognize — e.g. a newer
+// contract version emitting an event type added after this indexer was
+// built. Callers should log it and skip the event rather than treat it as a
+// decode failure that halts ingestion; a *known* event type with a
+// malformed payload is a real bug and must still be treated as a hard
+// error.
+var ErrUnknownEventType = errors.New("unknown event type")
 
 // DecodeEvent decodes a Soroban contract event into a ContractEvent.
 // id is the RPC's stable per-event id, used to dedupe events in storage.
@@ -35,9 +45,9 @@ func DecodeEvent(topics []string, valueXdr string, ledger uint64, txHash string,
 
 	switch eventType {
 	case "posted":
-		// Payload: (owner, amount, token, claim_deadline)
+		// Payload: (owner, amount, token, claim_deadline, arbiter, review_window)
 		vec, ok := val.GetVec()
-		if !ok || vec == nil || len(*vec) != 4 {
+		if !ok || vec == nil || len(*vec) != 6 {
 			return ContractEvent{}, fmt.Errorf("event %s: invalid payload for posted event", id)
 		}
 		owner, err := scValToAddress((*vec)[0])
@@ -64,6 +74,18 @@ func DecodeEvent(topics []string, valueXdr string, ledger uint64, txHash string,
 		}
 		payload["claim_deadline"] = uint64(deadline)
 
+		arbiter, err := scValToAddress((*vec)[4])
+		if err != nil {
+			return ContractEvent{}, fmt.Errorf("event %s: arbiter: %w", id, err)
+		}
+		payload["arbiter"] = arbiter
+
+		reviewWindow, ok := (*vec)[5].GetU64()
+		if !ok {
+			return ContractEvent{}, fmt.Errorf("event %s: review_window is not a u64", id)
+		}
+		payload["review_window"] = uint64(reviewWindow)
+
 	case "claimed":
 		// Payload: claimant (address)
 		claimant, err := scValToAddress(val)
@@ -71,6 +93,77 @@ func DecodeEvent(topics []string, valueXdr string, ledger uint64, txHash string,
 			return ContractEvent{}, fmt.Errorf("event %s: claimant: %w", id, err)
 		}
 		payload["claimant"] = claimant
+
+	case "submitted":
+		// Payload: (claimant, link, review_ends)
+		vec, ok := val.GetVec()
+		if !ok || vec == nil || len(*vec) != 3 {
+			return ContractEvent{}, fmt.Errorf("event %s: invalid payload for submitted event", id)
+		}
+		claimant, err := scValToAddress((*vec)[0])
+		if err != nil {
+			return ContractEvent{}, fmt.Errorf("event %s: claimant: %w", id, err)
+		}
+		payload["claimant"] = claimant
+
+		link, ok := (*vec)[1].GetStr()
+		if !ok {
+			return ContractEvent{}, fmt.Errorf("event %s: link is not a string", id)
+		}
+		payload["link"] = string(link)
+
+		reviewEnds, ok := (*vec)[2].GetU64()
+		if !ok {
+			return ContractEvent{}, fmt.Errorf("event %s: review_ends is not a u64", id)
+		}
+		payload["review_ends"] = uint64(reviewEnds)
+
+	case "rejected":
+		// Payload: (reason, new_deadline). new_deadline is the resulting
+		// claim_deadline on a first rejection, or the dispute_ends on a
+		// second — the caller must track rejection_count to know which.
+		vec, ok := val.GetVec()
+		if !ok || vec == nil || len(*vec) != 2 {
+			return ContractEvent{}, fmt.Errorf("event %s: invalid payload for rejected event", id)
+		}
+		reason, ok := (*vec)[0].GetStr()
+		if !ok {
+			return ContractEvent{}, fmt.Errorf("event %s: reason is not a string", id)
+		}
+		payload["reason"] = string(reason)
+
+		newDeadline, ok := (*vec)[1].GetU64()
+		if !ok {
+			return ContractEvent{}, fmt.Errorf("event %s: new_deadline is not a u64", id)
+		}
+		payload["new_deadline"] = uint64(newDeadline)
+
+	case "disputed":
+		// Payload: dispute_ends (u64, not wrapped in a vec)
+		disputeEnds, ok := val.GetU64()
+		if !ok {
+			return ContractEvent{}, fmt.Errorf("event %s: dispute_ends is not a u64", id)
+		}
+		payload["dispute_ends"] = uint64(disputeEnds)
+
+	case "resolved":
+		// Payload: (claimant_amount, owner_amount) — the amount each side
+		// actually received, from either resolve_dispute or split_unresolved.
+		vec, ok := val.GetVec()
+		if !ok || vec == nil || len(*vec) != 2 {
+			return ContractEvent{}, fmt.Errorf("event %s: invalid payload for resolved event", id)
+		}
+		claimantAmount, err := scValToI128String((*vec)[0])
+		if err != nil {
+			return ContractEvent{}, fmt.Errorf("event %s: claimant_amount: %w", id, err)
+		}
+		payload["claimant_amount"] = claimantAmount
+
+		ownerAmount, err := scValToI128String((*vec)[1])
+		if err != nil {
+			return ContractEvent{}, fmt.Errorf("event %s: owner_amount: %w", id, err)
+		}
+		payload["owner_amount"] = ownerAmount
 
 	case "completed":
 		// Payload: (claimant, amount)
@@ -109,7 +202,7 @@ func DecodeEvent(topics []string, valueXdr string, ledger uint64, txHash string,
 		payload["amount"] = amount
 
 	default:
-		return ContractEvent{}, fmt.Errorf("event %s: unknown event type: %s", id, eventType)
+		return ContractEvent{}, fmt.Errorf("event %s: %w: %q", id, ErrUnknownEventType, eventType)
 	}
 
 	return ContractEvent{
@@ -126,12 +219,14 @@ func DecodeEvent(topics []string, valueXdr string, ledger uint64, txHash string,
 // base64 XDR ScVal) into a ContractBounty.
 //
 // The contract's #[contracttype] Bounty struct is encoded as an ScVal map
-// with Symbol keys, sorted alphabetically by field name: amount,
-// claim_deadline, claimant, created_at, description, id, owner, status,
-// title, token. A unit enum variant such as BountyStatus::Open encodes as a
-// one-element vec holding the variant's name as a Symbol. Option<Address>
-// encodes as ScvVoid for None, or the address itself for Some. All of this
-// was verified against a real testnet get_bounty response.
+// with Symbol keys, sorted alphabetically by field name: amount, arbiter,
+// claim_deadline, claimant, created_at, description, dispute_ends, id,
+// last_rejection_reason, owner, rejection_count, review_ends,
+// review_window, status, submission_link, title, token. A unit enum
+// variant such as BountyStatus::Open encodes as a one-element vec holding
+// the variant's name as a Symbol. Option<Address> and Option<String> encode
+// as ScvVoid for None, or the value itself for Some. All of this was
+// verified against a real testnet get_bounty response.
 func DecodeContractBounty(xdrBase64 string) (ContractBounty, error) {
 	val, err := decodeScVal(xdrBase64)
 	if err != nil {
@@ -245,6 +340,80 @@ func DecodeContractBounty(xdrBase64 string) (ContractBounty, error) {
 		return ContractBounty{}, fmt.Errorf("claim_deadline is not a u64")
 	}
 	b.ClaimDeadline = uint64(deadline)
+
+	arbiterVal, err := field("arbiter")
+	if err != nil {
+		return ContractBounty{}, err
+	}
+	if b.Arbiter, err = scValToAddress(arbiterVal); err != nil {
+		return ContractBounty{}, fmt.Errorf("arbiter: %w", err)
+	}
+
+	reviewWindowVal, err := field("review_window")
+	if err != nil {
+		return ContractBounty{}, err
+	}
+	reviewWindow, ok := reviewWindowVal.GetU64()
+	if !ok {
+		return ContractBounty{}, fmt.Errorf("review_window is not a u64")
+	}
+	b.ReviewWindow = uint64(reviewWindow)
+
+	reviewEndsVal, err := field("review_ends")
+	if err != nil {
+		return ContractBounty{}, err
+	}
+	reviewEnds, ok := reviewEndsVal.GetU64()
+	if !ok {
+		return ContractBounty{}, fmt.Errorf("review_ends is not a u64")
+	}
+	b.ReviewEnds = uint64(reviewEnds)
+
+	disputeEndsVal, err := field("dispute_ends")
+	if err != nil {
+		return ContractBounty{}, err
+	}
+	disputeEnds, ok := disputeEndsVal.GetU64()
+	if !ok {
+		return ContractBounty{}, fmt.Errorf("dispute_ends is not a u64")
+	}
+	b.DisputeEnds = uint64(disputeEnds)
+
+	rejectionCountVal, err := field("rejection_count")
+	if err != nil {
+		return ContractBounty{}, err
+	}
+	rejectionCount, ok := rejectionCountVal.GetU32()
+	if !ok {
+		return ContractBounty{}, fmt.Errorf("rejection_count is not a u32")
+	}
+	b.RejectionCount = uint32(rejectionCount)
+
+	submissionLinkVal, err := field("submission_link")
+	if err != nil {
+		return ContractBounty{}, err
+	}
+	if submissionLinkVal.Type != xdr.ScValTypeScvVoid {
+		link, ok := submissionLinkVal.GetStr()
+		if !ok {
+			return ContractBounty{}, fmt.Errorf("submission_link is not a string")
+		}
+		s := string(link)
+		b.SubmissionLink = &s
+	}
+
+	lastRejectionReasonVal, err := field("last_rejection_reason")
+	if err != nil {
+		return ContractBounty{}, err
+	}
+	if lastRejectionReasonVal.Type != xdr.ScValTypeScvVoid {
+		reason, ok := lastRejectionReasonVal.GetStr()
+		if !ok {
+			return ContractBounty{}, fmt.Errorf("last_rejection_reason is not a string")
+		}
+		s := string(reason)
+		b.LastRejectionReason = &s
+	}
 
 	return b, nil
 }
