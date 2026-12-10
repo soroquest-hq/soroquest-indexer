@@ -42,11 +42,11 @@ paths:
       parameters:
         - name: status
           in: query
-          description: Filter by bounty status (open, claimed, completed, cancelled)
+          description: Filter by bounty status (open, claimed, submitted, disputed, completed, cancelled)
           required: false
           schema:
             type: string
-            enum: [open, claimed, completed, cancelled]
+            enum: [open, claimed, submitted, disputed, completed, cancelled]
         - name: owner
           in: query
           description: Filter by bounty creator Stellar public key
@@ -139,11 +139,28 @@ components:
           example: CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA
         status:
           type: string
-          enum: [open, claimed, completed, cancelled]
+          enum: [open, claimed, submitted, disputed, completed, cancelled]
         claimant:
           type: string
           nullable: true
+        arbiter:
+          type: string
+          example: GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI
+        review_window:
+          type: integer
         created_at:
           type: integer
         claim_deadline:
           type: integer
+        review_ends:
+          type: integer
+        dispute_ends:
+          type: integer
+        rejection_count:
+          type: integer
+        submission_link:
+          type: string
+          nullable: true
+        last_rejection_reason:
+          type: string
+          nullable: true

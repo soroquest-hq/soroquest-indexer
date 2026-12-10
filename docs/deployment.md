@@ -8,7 +8,7 @@ This guide describes how to deploy the SoroQuest Indexer daemon and PostgreSQL d
 
 - A [Render](https://render.com) account.
 - The `soroquest-hq/soroquest-indexer` repository connected to your Render account.
-- Deployed Soroban escrow contract ID on Stellar Testnet (`CA7C6LGWPTZVUTZX7EXJVLWCQG6DVWPROBPO3FGXYKEY4W5H4HRPO5UV`).
+- Deployed Soroban escrow contract ID on Stellar Testnet (`CDAXXZPWBKY6JYW3UCKEPAJQEKTF6F52RHJWZGLWRLDVB2VCUPOSJMIR`).
 
 ---
 
@@ -48,7 +48,7 @@ This guide describes how to deploy the SoroQuest Indexer daemon and PostgreSQL d
    - `DATABASE_URL`: *(paste the Internal Database URL from Step 1)*
    - `STELLAR_RPC_URL`: `https://soroban-testnet.stellar.org`
    - `STELLAR_NETWORK_PASSPHRASE`: `Test SDF Network ; September 2015`
-   - `CONTRACT_ID`: `CA7C6LGWPTZVUTZX7EXJVLWCQG6DVWPROBPO3FGXYKEY4W5H4HRPO5UV`
+   - `CONTRACT_ID`: `CDAXXZPWBKY6JYW3UCKEPAJQEKTF6F52RHJWZGLWRLDVB2VCUPOSJMIR`
 5. Click **Deploy Web Service**.
 
 ---
